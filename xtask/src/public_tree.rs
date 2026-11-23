@@ -3,8 +3,8 @@
 //! git-ignored `docs/private/` beyond one line in `AGENTS.md`. No tracked file outside `vendor/` names
 //! a home directory or the project's internal coordination (`internal_marks`), and no tracked file that
 //! is not Rust source names a public IPv4 host outside the documentation ranges and the public
-//! resolvers. When `docs/private/public-tree-deny.txt` exists, no such file uses the names it lists
-//! either.
+//! resolvers. When `docs/private/public-tree-deny.txt` exists, no tracked file outside `vendor/` uses
+//! the names it lists either.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -174,8 +174,23 @@ fn doc_problems(path: &str, text: &str, commits: &[String]) -> Vec<String> {
     problems
 }
 
-fn file_problems(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
+fn denied(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
     let mut problems = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        for name in deny.iter().filter(|name| name.matches(line)) {
+            problems.push(format!(
+                "{path}:{}: `{}` is {}",
+                index + 1,
+                name.pattern,
+                name.category
+            ));
+        }
+    }
+    problems
+}
+
+fn file_problems(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
+    let mut problems = denied(path, text, deny);
     let is_rust = path.ends_with(".rs");
     for (index, line) in text.lines().enumerate() {
         let at = format!("{path}:{}", index + 1);
@@ -183,9 +198,6 @@ fn file_problems(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
             problems.push(format!(
                 "{at}: `{name}` is {kind}; say what it is, not where the project keeps it"
             ));
-        }
-        for name in deny.iter().filter(|name| name.matches(line)) {
-            problems.push(format!("{at}: `{}` is {}", name.pattern, name.category));
         }
         for home in HOMES {
             if line.contains(home) {
@@ -321,7 +333,7 @@ fn concord_commits(root: &Path, candidates: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn tracked(root: &Path) -> Vec<String> {
+pub(crate) fn tracked(root: &Path) -> Vec<String> {
     Command::new("git")
         .args(["ls-files", "-z"])
         .current_dir(root)

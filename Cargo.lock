@@ -161,15 +161,15 @@ dependencies = [
 
 [[package]]
 name = "alloc-no-stdlib"
-version = "2.0.4"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
 
 [[package]]
 name = "alloc-stdlib"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
  "alloc-no-stdlib",
 ]
@@ -187,17 +187,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "annotate-snippets"
-version = "0.12.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2a5b0a5ab8561c603f16c3b78c24a386b1f70e7fc1b1b1e8c15738828e4a176"
-dependencies = [
- "anstyle",
- "memchr",
- "unicode-width",
 ]
 
 [[package]]
@@ -488,6 +477,9 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "quinn",
  "rand 0.9.5",
@@ -499,6 +491,7 @@ dependencies = [
  "socket2",
  "time",
  "tokio",
+ "tokio-rustls",
  "windows-sys 0.61.2",
 ]
 
@@ -683,9 +676,9 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "5.0.3"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+checksum = "34c6783f42c21c952ad7112b354f0ba2f10760e9decea5b1b60523d6e270faaf"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -784,15 +777,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
  "nom",
-]
-
-[[package]]
-name = "cfb-mode"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac64b0984be8510caae81455ea2c8c23e5af6be61c36129df62f3380d5d64e1f"
-dependencies = [
- "cipher 0.5.2",
 ]
 
 [[package]]
@@ -1001,11 +985,8 @@ dependencies = [
  "concord-ffi",
  "concord-platform",
  "concord-rpc",
- "concord-tun",
  "log",
- "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1015,12 +996,14 @@ dependencies = [
 name = "concord-api"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "concord-common",
  "concord-engine",
  "concord-platform",
  "concord-proto",
  "concord-test-support",
  "futures-util",
+ "serde",
  "serde_json",
  "tempfile",
  "time",
@@ -1036,6 +1019,7 @@ dependencies = [
  "async-trait",
  "compact_str",
  "concord-test-support",
+ "hyper",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -1058,6 +1042,7 @@ dependencies = [
  "ipnetwork",
  "percent-encoding",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1121,8 +1106,8 @@ dependencies = [
  "concord-config",
  "concord-net",
  "concord-platform",
+ "concord-quic",
  "concord-tls",
- "concord-transport",
  "futures-util",
  "h3",
  "h3-quinn",
@@ -1136,10 +1121,10 @@ dependencies = [
  "rcgen",
  "regex",
  "rustls",
- "rustls-pki-types",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1177,6 +1162,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2",
  "tempfile",
  "thiserror 2.0.21",
@@ -1220,6 +1206,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "idna",
  "indexmap",
  "md-5 0.10.6",
  "psl",
@@ -1271,6 +1258,7 @@ dependencies = [
 name = "concord-mitm"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
@@ -1295,6 +1283,7 @@ dependencies = [
  "jaq-std",
  "rand 0.9.5",
  "rcgen",
+ "regex-syntax",
  "rquickjs",
  "rustls",
  "rustls-pki-types",
@@ -1372,7 +1361,6 @@ name = "concord-proxy"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
- "aes 0.9.3",
  "aes-gcm 0.10.3",
  "arc-swap",
  "argon2 0.5.3",
@@ -1382,7 +1370,6 @@ dependencies = [
  "blake2 0.10.6",
  "blake3",
  "bytes",
- "cfb-mode",
  "chacha20 0.9.1",
  "chacha20poly1305 0.10.1",
  "concord-common",
@@ -1391,6 +1378,7 @@ dependencies = [
  "concord-net",
  "concord-netstack",
  "concord-platform",
+ "concord-quic",
  "concord-test-support",
  "concord-tls",
  "concord-transport",
@@ -1433,6 +1421,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-quic"
+version = "0.1.0"
+dependencies = [
+ "blake2 0.10.6",
+ "bytes",
+ "concord-common",
+ "futures-util",
+ "hex",
+ "quinn",
+ "quinn-proto",
+ "rand 0.9.5",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "concord-rpc"
 version = "0.1.0"
 dependencies = [
@@ -1456,6 +1461,7 @@ dependencies = [
  "concord-common",
  "concord-config",
  "concord-platform",
+ "fancy-regex",
  "indexmap",
  "maxminddb",
  "prost",
@@ -1463,7 +1469,7 @@ dependencies = [
  "regex",
  "ruzstd",
  "serde",
- "serde-saphyr",
+ "serde_json",
  "smallvec",
  "tempfile",
 ]
@@ -1484,6 +1490,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "boring",
+ "boring-sys",
  "brotli-decompressor",
  "bytes",
  "concord-common",
@@ -2060,15 +2067,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "encoding_rs_io"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
-dependencies = [
- "encoding_rs",
-]
-
-[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2297,9 +2295,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2537,7 +2535,7 @@ dependencies = [
  "ip_network_table",
  "ipnetwork",
  "libc",
- "nix 0.31.3",
+ "nix",
  "parking_lot",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
@@ -3574,10 +3572,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "netlink-proto"
-version = "0.13.0"
+name = "netlink-packet-route"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b"
+checksum = "d3c407d8e95c0128ee5729728482a369f3ba9a0d9ba8335c20949a8d8989cf6b"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "log",
+ "netlink-packet-core",
+ "zerocopy",
+]
+
+[[package]]
+name = "netlink-proto"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "deb648c817503ada468a15b8fb7a37d2061079dc0905f2c6552392850279dd85"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -3585,7 +3596,6 @@ dependencies = [
  "log",
  "netlink-packet-core",
  "netlink-sys",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3603,18 +3613,6 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
-name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
@@ -3625,12 +3623,6 @@ dependencies = [
  "libc",
  "memoffset",
 ]
-
-[[package]]
-name = "nohash-hasher"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nom"
@@ -4453,7 +4445,7 @@ dependencies = [
  "flume",
  "libc",
  "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-route 0.33.0",
  "netlink-sys",
  "windows-sys 0.61.2",
 ]
@@ -4506,19 +4498,18 @@ dependencies = [
 
 [[package]]
 name = "rtnetlink"
-version = "0.23.0"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90f60a3ee149005c5819e03e3d73ba4a470bc18b52b0c8422cfe1bea2cae63c6"
+checksum = "3ebb223efd6a02c17e119412e8a06640abead288a44256e642377e1c09d2134c"
 dependencies = [
  "futures-channel",
  "futures-util",
  "log",
  "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-route 0.34.0",
  "netlink-proto",
  "netlink-sys",
- "nix 0.30.1",
- "thiserror 2.0.21",
+ "nix",
  "tokio",
 ]
 
@@ -4597,7 +4588,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
 dependencies = [
  "log",
- "nix 0.31.3",
+ "nix",
  "ssh-encoding",
  "windows-sys 0.61.2",
 ]
@@ -4947,23 +4938,6 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde-saphyr"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a253edfdea34032da21af84e16fcc94f4c7a6ba237f9f3bc2dbf43cea8535c44"
-dependencies = [
- "annotate-snippets",
- "base64 0.23.1",
- "encoding_rs_io",
- "granit-parser",
- "nohash-hasher",
- "num-traits",
- "serde_core",
- "smallvec",
- "zmij",
 ]
 
 [[package]]
@@ -5752,7 +5726,7 @@ dependencies = [
  "libc",
  "libloading 0.9.0",
  "log",
- "nix 0.31.3",
+ "nix",
  "route_manager",
  "scopeguard",
  "tokio",
@@ -5862,12 +5836,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
-name = "unicode-width"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
 name = "universal-hash"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5901,9 +5869,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -6447,6 +6415,7 @@ version = "0.1.0"
 dependencies = [
  "concord-config",
  "concord-proto",
+ "idna",
  "proc-macro2",
  "quote",
  "serde",

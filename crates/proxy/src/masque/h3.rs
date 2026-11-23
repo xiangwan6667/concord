@@ -2,18 +2,17 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use concord_common::{DialCx, Tasks};
+use concord_common::{CoreError, DialCx, Tasks};
+use concord_quic::{QuicConn, io_error};
 use http::{Method, Request};
 use tokio::task::JoinHandle;
 
 use super::config::Config;
-use crate::quic::{QuicConn, io_error};
 
 pub(super) type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 pub(super) type Driver = h3::client::Connection<h3_quinn::Connection, Bytes>;
 pub(super) type RequestStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 pub(super) type Send = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-pub(super) type Recv = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 pub(super) struct Client {
     pub(super) quic: QuicConn,
@@ -113,10 +112,11 @@ impl Client {
         };
         let response = stream.recv_response().await.map_err(io_error)?;
         if !response.status().is_success() || (ip && response.status() != http::StatusCode::OK) {
-            return Err(io::Error::other(format!(
-                "MASQUE CONNECT rejected: {}",
-                response.status()
-            )));
+            let message = format!("MASQUE CONNECT rejected: {}", response.status());
+            if ip || matches!(response.status().as_u16(), 401 | 407) {
+                return Err(io::Error::other(message));
+            }
+            return Err(CoreError::TargetRefused(message).into());
         }
         Ok(stream)
     }

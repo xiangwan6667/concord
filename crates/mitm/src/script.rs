@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::BoxStream;
 use concord_common::sync::lock;
+use concord_common::{BoxStream, ScriptNotification, Tasks};
 use concord_config::mitm::{IssueKind, LineError, ScriptDef};
 use sha2::{Digest, Sha256};
 
@@ -16,6 +16,7 @@ pub use concord_config::mitm::{
 
 use crate::cron::CronSchedule;
 use crate::heads::HeadConditions;
+use crate::limits::Limits;
 use crate::pattern::Pattern;
 use crate::rules::read_resource;
 use crate::view::{LineView, ScriptView, ScriptViewKind};
@@ -41,6 +42,8 @@ pub struct ScriptResponse {
     pub status: u16,
     pub header: HeaderList,
     pub body: Option<Vec<u8>>,
+    /// What followed a body read whole, as gRPC's `grpc-status`.
+    pub trailers: Option<HeaderList>,
 }
 
 /// What a script returned; whatever is empty stays as it was.
@@ -50,6 +53,7 @@ pub struct ScriptResult {
     pub status: u16,
     pub header: Option<HeaderList>,
     pub body: Option<Vec<u8>>,
+    pub trailers: Option<HeaderList>,
     pub response: Option<ScriptResponse>,
     pub abort: bool,
     pub value: Vec<u8>,
@@ -63,9 +67,13 @@ pub struct ScriptEvent {
 #[async_trait]
 pub trait ScriptDial: Send + Sync {
     async fn dial(&self, host: &str, port: u16) -> io::Result<BoxStream>;
+
+    /// Where the script's own requests run; the run ends them with itself.
+    fn tasks(&self) -> Tasks;
 }
 
 pub type ConsoleSink = Arc<dyn Fn(&str) + Send + Sync>;
+pub type NotifySink = Arc<dyn Fn(ScriptNotification) + Send + Sync>;
 
 pub struct ScriptInvocation {
     pub name: String,
@@ -73,6 +81,7 @@ pub struct ScriptInvocation {
     pub kind: String,
     pub argument: Option<serde_json::Value>,
     pub binary_body: bool,
+    pub full_header: bool,
     pub request: Option<ScriptRequest>,
     pub response: Option<ScriptResponse>,
     /// Opens a connection the rules route like any other and that is never
@@ -84,6 +93,15 @@ pub struct ScriptInvocation {
     pub event: Option<ScriptEvent>,
     pub trigger: String,
     pub console: Option<ConsoleSink>,
+    pub notify: Option<NotifySink>,
+    /// A `rule` script's `$request`.
+    pub rule: Option<serde_json::Value>,
+    /// A `dns` script's `$domain`.
+    pub domain: Option<String>,
+    /// What a notification it posts names: the `connection.watch` id of the upstream
+    /// connection, and the captured exchange.
+    pub connection: Option<u64>,
+    pub exchange: Option<i64>,
 }
 
 impl ScriptInvocation {
@@ -94,6 +112,7 @@ impl ScriptInvocation {
             kind: String::new(),
             argument: None,
             binary_body: false,
+            full_header: false,
             request: None,
             response: None,
             dial,
@@ -103,6 +122,11 @@ impl ScriptInvocation {
             event: None,
             trigger: String::new(),
             console: None,
+            notify: None,
+            rule: None,
+            domain: None,
+            connection: None,
+            exchange: None,
         }
     }
 }
@@ -199,6 +223,7 @@ pub struct Script {
     pub(crate) conditions: HeadConditions,
     pub requires_body: bool,
     pub binary_body: bool,
+    pub full_header: bool,
     pub max_size: i64,
     pub cronexp: String,
     pub(crate) cron: Option<CronSchedule>,
@@ -207,6 +232,8 @@ pub struct Script {
     pub argument: Option<serde_json::Value>,
     pub(crate) program: Arc<dyn ScriptProgram>,
     pub(crate) key: [u8; 32],
+    /// The module whose line it is; none for the profile's own.
+    pub(crate) module: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Script {
@@ -219,6 +246,10 @@ impl std::fmt::Debug for Script {
 }
 
 impl Script {
+    pub(crate) fn pattern(&self) -> Option<&Pattern> {
+        self.pattern.as_ref()
+    }
+
     pub fn is_task(&self) -> bool {
         self.kind.is_task()
     }
@@ -244,6 +275,8 @@ impl Script {
                 ScriptKind::Cron => ScriptViewKind::Cron,
                 ScriptKind::Event => ScriptViewKind::Event,
                 ScriptKind::Generic => ScriptViewKind::Generic,
+                ScriptKind::Rule => ScriptViewKind::Rule,
+                ScriptKind::Dns => ScriptViewKind::Dns,
             },
             path: self.path.clone(),
             pattern: self
@@ -261,11 +294,13 @@ impl Script {
         })
     }
 
-    pub(crate) fn body_limit(&self, max_body_size: i64) -> i64 {
-        if self.max_size > 0 && self.max_size < max_body_size {
-            self.max_size
-        } else {
-            max_body_size
+    /// The engine's limit for one body unless the line sets `max-size`, which may go up to
+    /// what all bodies share; -1 takes all of it.
+    pub(crate) fn body_limit(&self, limits: &Limits) -> i64 {
+        match self.max_size {
+            0 => limits.max_body_size,
+            -1 => limits.body_buffer,
+            size => size.min(limits.body_buffer),
         }
     }
 }
@@ -300,6 +335,7 @@ pub(crate) fn compile_script(
         conditions,
         requires_body: def.requires_body,
         binary_body: def.binary_body,
+        full_header: def.full_header,
         max_size: def.max_size,
         cronexp: def.cronexp.clone(),
         cron,
@@ -308,6 +344,7 @@ pub(crate) fn compile_script(
         argument: def.argument.clone(),
         program,
         key,
+        module: None,
     })
 }
 
@@ -453,9 +490,9 @@ mod tests {
         let s = |text: &str| Some(serde_json::Value::String(text.to_string()));
         let cases = vec![
             (
-                r#"Ads = type=http-response,pattern=^https://a\.com/(x|y),requires-body=1,max-size=1024,timeout=10,script-path=a.js,argument="k=v,w""#,
+                r#"Sample = type=http-response,pattern=^https://a\.test/(x|y),requires-body=1,max-size=1024,timeout=10,script-path=a.js,argument="k=v,w""#,
                 Want {
-                    name: "Ads",
+                    name: "Sample",
                     kind: ScriptKind::HttpResponse,
                     requires_body: true,
                     max_size: 1024,
@@ -465,7 +502,7 @@ mod tests {
                 },
             ),
             (
-                r"Req = type=http-request,pattern=^https://a\.com/\d{1,3},script-path=a.js,binary-body-mode=true,timeout=600",
+                r"Req = type=http-request,pattern=^https://a\.test/\d{1,3},script-path=a.js,binary-body-mode=true,timeout=600",
                 Want {
                     name: "Req",
                     kind: ScriptKind::HttpRequest,
@@ -475,17 +512,18 @@ mod tests {
                 },
             ),
             (
-                r#"http-response ^https:\/\/a\.com\/x script-path=a.js, requires-body=true, max-size=-1, tag=Loon, argument-json="{\"on\":true}""#,
+                r#"http-response ^https:\/\/a\.test\/x script-path=a.js, requires-body=true, max-size=-1, tag=Loon, argument-json="{\"on\":true}""#,
                 Want {
                     name: "Loon",
                     kind: ScriptKind::HttpResponse,
                     requires_body: true,
+                    max_size: -1,
                     argument: Some(serde_json::json!({"on": true})),
                     ..Want::default()
                 },
             ),
             (
-                r"http-request ^https://a\.com script-path=a.js",
+                r"http-request ^https://a\.test script-path=a.js",
                 Want {
                     name: "a.js",
                     kind: ScriptKind::HttpRequest,
@@ -588,26 +626,50 @@ mod tests {
             assert_eq!(got.path, "a.js");
         }
         let req = parse_script(
-            r"Req = type=http-request,pattern=^https://a\.com/\d{1,3},script-path=a.js",
+            r"Req = type=http-request,pattern=^https://a\.test/\d{1,3},script-path=a.js",
             &resources,
             &host,
         )
         .unwrap();
-        assert!(req.matches_http("https://a.com/12", false));
+        assert!(req.matches_http("https://a.test/12", false));
+    }
+
+    #[test]
+    fn max_size_reaches_past_one_body_up_to_what_all_bodies_share() {
+        use crate::limits::{RawLimits, Resolve};
+
+        let (_home, resources, host) = setup();
+        let limits = Limits {
+            max_body_size: 4 << 20,
+            body_buffer: 32 << 20,
+            ..RawLimits::default().resolve()
+        };
+        let limit = |size: &str| {
+            let line =
+                format!("S = type=http-response,pattern=a,requires-body=1,{size}script-path=a.js");
+            parse_script(&line, &resources, &host)
+                .unwrap()
+                .body_limit(&limits)
+        };
+        assert_eq!(limit(""), 4 << 20);
+        assert_eq!(limit("max-size=1024,"), 1024);
+        assert_eq!(limit("max-size=20000000,"), 20_000_000);
+        assert_eq!(limit("max-size=99999999,"), 32 << 20);
+        assert_eq!(limit("max-size=-1,"), 32 << 20);
     }
 
     #[test]
     fn script_lines_read_head_conditions() {
         let (_home, resources, host) = setup();
         let script = parse_script(
-            r#"Ads = type=http-response,pattern=^https://a\.com/,request-head="^(?=POST )",response-head=" 200\r\n",script-path=a.js"#,
+            r#"Sample = type=http-response,pattern=^https://a\.test/,request-head="^(?=POST )",response-head=" 200\r\n",script-path=a.js"#,
             &resources,
             &host,
         )
         .unwrap();
         assert!(script.conditions.request.is_some() && script.conditions.response.is_some());
         let plain = parse_script(
-            r"Ads = type=http-response,pattern=^https://a\.com/,script-path=a.js",
+            r"Sample = type=http-response,pattern=^https://a\.test/,script-path=a.js",
             &resources,
             &host,
         )
@@ -620,10 +682,9 @@ mod tests {
         let (_home, resources, host) = setup();
         let cases = [
             (
-                "DNS = type=dns,script-path=a.js",
-                "dns scripts are not supported",
+                "X = type=network-changed,script-path=a.js",
+                "network-changed scripts are not supported",
             ),
-            ("rule Ad script-path=a.js", "rule scripts are not supported"),
             ("Cron = type=cron,script-path=a.js", "cronexp is missing"),
             (
                 r#"Cron = type=cron,cronexp="0 9 * *",script-path=a.js"#,
@@ -647,8 +708,8 @@ mod tests {
                 "pattern is missing",
             ),
             (
-                "X = type=http-request,pattern=a,script-path=a.js,full-header-mode=true",
-                "full-header-mode is not supported",
+                "X = type=http-request,pattern=a,script-path=a.js,full-header-mode=maybe",
+                "invalid full-header-mode",
             ),
             (
                 "X = type=http-request,pattern=a,script-path=a.js,max-size=-2",

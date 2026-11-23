@@ -16,7 +16,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::{download, touch};
+use super::fetch::{download_spilled, file_digest, touch};
 use crate::error::{GeoUpdateError, WriteError};
 use crate::route::RouteCounters;
 
@@ -201,27 +201,31 @@ impl GeoUpdater {
     pub async fn fetch_missing(
         &self,
         file: GeoFile,
+        urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        self.reported(file, self.download_missing(file, fetcher))
+        self.reported(file, self.download_missing(file, urls, fetcher))
             .await
     }
 
     async fn download_missing(
         &self,
         file: GeoFile,
+        urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
         let name = geo_file_name(file);
         tracing::info!("Can't find {name}, start download");
-        let urls = self.urls.load_full();
-        let bytes = download(fetcher, geo_request(urls.url(file)))
+        let home = self.home()?;
+        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), home.root())
             .await
             .map_err(|source| GeoUpdateError::Download {
                 what: name.to_string(),
                 source,
             })?;
-        self.write(file, &bytes)?;
+        spilled
+            .store(&home, self.store.path(file))
+            .map_err(WriteError::from)?;
         Ok(self.store.ensure(file)?)
     }
 
@@ -257,7 +261,8 @@ impl GeoUpdater {
         answered.cancelled().await;
         let mut failures = 0;
         while self.store.ensure(file).is_err() {
-            if let Err(err) = self.fetch_missing(file, fetcher).await {
+            let urls = self.urls.load_full();
+            if let Err(err) = self.fetch_missing(file, &urls, fetcher).await {
                 tracing::warn!("[GEO] {err}");
                 sleep(provider_backoff(failures, GEO_RETRY_CAP)).await;
                 failures = failures.saturating_add(1);
@@ -269,33 +274,36 @@ impl GeoUpdater {
     pub async fn replace_invalid(
         &self,
         file: GeoFile,
+        urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        self.reported(file, self.download_replacement(file, fetcher))
+        self.reported(file, self.download_replacement(file, urls, fetcher))
             .await
     }
 
     async fn download_replacement(
         &self,
         file: GeoFile,
+        urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
         let name = geo_file_name(file);
         tracing::warn!("{name} invalid, remove and download");
-        let urls = self.urls.load_full();
-        let bytes = download(fetcher, geo_request(urls.url(file)))
+        let home = self.home()?;
+        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), home.root())
             .await
             .map_err(|source| GeoUpdateError::Download {
                 what: name.to_string(),
                 source,
             })?;
-        self.write(file, &bytes)?;
+        spilled
+            .store(&home, self.store.path(file))
+            .map_err(WriteError::from)?;
         Ok(self.store.reload(file)?)
     }
 
-    fn write(&self, file: GeoFile, bytes: &[u8]) -> Result<(), WriteError> {
-        let home = lock(&self.home).clone().ok_or(WriteError::NotInitialized)?;
-        Ok(home.write_atomic(self.store.path(file), bytes)?)
+    fn home(&self) -> Result<Arc<HomeDir>, WriteError> {
+        lock(&self.home).clone().ok_or(WriteError::NotInitialized)
     }
 
     pub fn spawn_update(
@@ -321,7 +329,10 @@ impl GeoUpdater {
         let outcome = self.update_inner(file, fetcher).await;
         drop(claim);
         match &outcome {
-            Ok(Refresh::Updated) => self.route.moved(),
+            Ok(Refresh::Updated) => {
+                self.route.moved();
+                let _ = tokio::task::spawn_blocking(concord_platform::release_free_memory).await;
+            }
             Ok(Refresh::Unchanged) => {}
             Err(err) => tracing::error!("updateGeoData({kind}) error: {err}"),
         }
@@ -336,26 +347,40 @@ impl GeoUpdater {
         let label = geo_label(file);
         let path = self.store.path(file);
         let urls = self.urls.load_full();
-        let bytes = download(fetcher, geo_request(urls.url(file)))
+        let home = self.home()?;
+        let spilled = download_spilled(fetcher, geo_request(urls.url(file)), home.root())
             .await
             .map_err(|source| GeoUpdateError::Download {
                 what: format!("{label} database file"),
                 source,
             })?;
-        let same = tokio::fs::read(&path).await.is_ok_and(|old| old == bytes);
+        let old = path.clone();
+        let same = tokio::task::spawn_blocking(move || file_digest(&old))
+            .await?
+            .is_some_and(|digest| digest == spilled.digest);
         if same {
             let _ = tokio::task::spawn_blocking(move || touch(&path)).await;
             return Ok(Refresh::Unchanged);
         }
-        if bytes.is_empty() {
-            return Err(GeoUpdateError::NoData { label });
-        }
-        let bytes =
-            tokio::task::spawn_blocking(move || GeoStore::validate(file, &bytes).map(|()| bytes))
-                .await?
+        let spilled = tokio::task::spawn_blocking(move || {
+            let bytes = spilled.bytes().map_err(|err| GeoUpdateError::Invalid {
+                label,
+                message: err.to_string(),
+            })?;
+            if bytes.as_ref().is_empty() {
+                return Err(GeoUpdateError::NoData { label });
+            }
+            GeoStore::validate(file, bytes.as_ref())
                 .map_err(|message| GeoUpdateError::Invalid { label, message })?;
-        self.write(file, &bytes)
-            .map_err(|source| GeoUpdateError::Save { label, source })?;
+            Ok(spilled)
+        })
+        .await??;
+        spilled
+            .store(&home, &path)
+            .map_err(|err| GeoUpdateError::Save {
+                label,
+                source: err.into(),
+            })?;
         self.store.reload(file)?;
         Ok(Refresh::Updated)
     }
@@ -469,6 +494,7 @@ mod tests {
             sink.clone(),
             Arc::new(RouteCounters::new(sink)),
         );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
         std::fs::write(geo.store.path(GeoFile::Mmdb), b"fresh").unwrap();
         let tasks = TaskTracker::new();
         let fetcher: Arc<dyn Fetcher> = Arc::new(Unanswered);
@@ -504,7 +530,10 @@ mod tests {
         );
         concord_test_support::poison(&geo.home);
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
-        geo.write(GeoFile::Mmdb, b"written").unwrap();
+        geo.home()
+            .unwrap()
+            .write_atomic(geo.store.path(GeoFile::Mmdb), b"written")
+            .unwrap();
         assert_eq!(
             std::fs::read(geo.store.path(GeoFile::Mmdb)).unwrap(),
             b"written"

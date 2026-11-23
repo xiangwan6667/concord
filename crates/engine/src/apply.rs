@@ -2,16 +2,16 @@ use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, ClockOffset, CoreOptions, DialEnv, EventSink, HostResolver, NodeDialer,
     PacketSession, SockOpts,
 };
 use concord_config::general::General;
+use concord_config::mitm::modules::{ModuleTexts, Unreadable};
 use concord_config::ntp::NtpConfig;
 use concord_config::sniffer::{SniffProtocol, SnifferConfig};
 use concord_config::tun::TunConfig;
@@ -30,20 +30,20 @@ use concord_platform::{HomeDir, Platform};
 use concord_proxy::BuildCtx;
 use concord_rules::geo::{GeoError, GeoFile, GeoStore};
 use concord_rules::{CompileEnv, CompileError, RouteProgram, RuleSetStore};
-use concord_tls::{SystemRoots, TrustStore, parse_certificates};
-use concord_tun::{Congestion, Prefix, TunDevice};
+use concord_tls::TrustStore;
+use concord_tun::Prefix;
 use concord_tunnel::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
 use concord_tunnel::{Runtime, Tunnel};
-use rustls_pki_types::CertificateDer;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Failure, GeoUpdateError, RuleLoadError};
 use crate::fake_ip_store::FakeIpStore;
 use crate::lan;
 use crate::ops::on_parse_stack;
-use crate::resources::{GeoUpdater, GeoUrls, RuleProviders, TunnelFetcher};
+use crate::resources::{GeoUpdater, GeoUrls, Identity, RuleProviders, TunnelFetcher};
 use crate::route::RouteCounters;
-use crate::views::WarningView;
+use crate::trust::TrustCache;
+use crate::views::{WarningView, log_warnings, warning_views};
 
 pub(crate) struct Options {
     pub current: Arc<ArcSwap<CoreOptions>>,
@@ -348,48 +348,29 @@ pub(crate) struct Built {
     pub deferred_geo: Vec<GeoFile>,
     pub warnings: Vec<WarningView>,
     pub mitm: concord_config::MitmDef,
+    pub modules: Vec<concord_config::mitm::modules::AppliedModule>,
     pub trust: Arc<TrustStore>,
+    pub globals: Globals,
 }
 
-const CA_BUNDLE: &[u8] = include_bytes!("../../../assets/ca-certificates.crt");
-
-pub(crate) struct TrustCache {
-    system: Arc<SystemRoots>,
-    current: Mutex<Option<(Vec<String>, Arc<TrustStore>)>>,
-    clock: Arc<ClockOffset>,
+/// What a config sets on the engine outside its runtime. A build downloads with its own geo URLs
+/// and identity before they are in force, so a config that fails to build leaves them as they were.
+pub(crate) struct Globals {
+    geo_urls: Arc<GeoUrls>,
+    identity: Arc<Identity>,
+    ip4p: bool,
+    unified_delay: bool,
 }
 
-impl TrustCache {
-    pub fn new(clock: Arc<ClockOffset>) -> Self {
-        TrustCache {
-            system: Arc::default(),
-            current: Mutex::new(None),
-            clock,
-        }
-    }
-
-    pub fn for_custom(&self, custom: Vec<String>) -> Arc<TrustStore> {
-        let mut current = lock(&self.current);
-        if let Some((held, store)) = current.as_ref()
-            && *held == custom
-        {
-            return store.clone();
-        }
-        let mut certs = Vec::new();
-        for text in &custom {
-            let parsed = parse_certificates(text);
-            if parsed.is_empty() {
-                tracing::warn!("{text}\nadd error: add certificate failed");
-            }
-            certs.extend(parsed);
-        }
-        let store = self.store(certs);
-        *current = Some((custom, store.clone()));
-        store
-    }
-
-    fn store(&self, custom: Vec<CertificateDer<'static>>) -> Arc<TrustStore> {
-        TrustStore::with_system_roots(self.clock.clone(), self.system.clone(), CA_BUNDLE, custom)
+impl Globals {
+    pub(crate) fn put_in_force(self, shared: &Shared) {
+        shared.geo.urls.store(self.geo_urls);
+        shared.fetcher.identity.store(self.identity);
+        shared.sockets.set_ip4p(self.ip4p);
+        shared
+            .options
+            .unified_delay
+            .store(self.unified_delay, Ordering::Relaxed);
     }
 }
 
@@ -410,7 +391,8 @@ pub(crate) struct Shared {
     pub rule_providers: ArcSwapOption<RuleProviders>,
     pub fake_ip_store: Arc<FakeIpStore>,
     pub android: bool,
-    pub proxy_tasks: crate::proxy_tasks::ProxyTasks,
+    pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
+    pub scripts: Arc<concord_common::scripts::ScriptSlot>,
 }
 
 /// Why a config could not be applied. Only the text reaches the host, as the failure message.
@@ -422,7 +404,7 @@ pub(crate) enum ApplyError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Save(io::Error),
-    #[error("{}", .0.message)]
+    #[error(transparent)]
     Parse(Failure),
     #[error(transparent)]
     Providers(#[from] RuleLoadError),
@@ -479,6 +461,7 @@ pub(crate) async fn load_profile(
             capabilities: capabilities(),
             android,
             age_secret_key: None,
+            modules: module_texts(&home, &raw.mitm),
         };
         Ok(concord_config::load_raw(raw, &options)?)
     })
@@ -486,8 +469,31 @@ pub(crate) async fn load_profile(
     .map_err(ApplyError::Parse)?
 }
 
+/// The text of each module the `mitm` section names by a path in the MITM directory, or why
+/// it cannot be read.
+fn module_texts(home: &HomeDir, section: &concord_config::Map) -> ModuleTexts {
+    let dir = home.join(concord_config::mitm::modules::MITM_DIR);
+    concord_config::mitm::modules::module_paths(section)
+        .into_iter()
+        .map(|(name, path)| {
+            let inside = std::path::Path::new(&path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+            let text = if inside {
+                std::fs::read_to_string(dir.join(&path)).map_err(|err| Unreadable(err.to_string()))
+            } else {
+                Err(Unreadable(format!(
+                    "{path} is not a path inside the MITM directory"
+                )))
+            };
+            (name, text)
+        })
+        .collect()
+}
+
 async fn compile_program(
     shared: &Shared,
+    globals: &Globals,
     profile: &mut Profile,
     env: &Arc<CompileEnv>,
 ) -> Result<RouteProgram, ApplyError> {
@@ -506,7 +512,9 @@ async fn compile_program(
         match compiled {
             Ok(program) => return Ok(program),
             Err(err) => match geo_problem(&err) {
-                Some(problem) if fetched.insert(problem) => fetch_geo(shared, problem).await?,
+                Some(problem) if fetched.insert(problem) => {
+                    fetch_geo(shared, globals, problem).await?;
+                }
                 _ => return Err(err.into()),
             },
         }
@@ -519,10 +527,16 @@ fn geo_problem(err: &CompileError) -> Option<GeoProblem> {
         .or_else(|| err.invalid_geo_file().map(GeoProblem::Invalid))
 }
 
-async fn fetch_geo(shared: &Shared, problem: GeoProblem) -> Result<(), ApplyError> {
+async fn fetch_geo(
+    shared: &Shared,
+    globals: &Globals,
+    problem: GeoProblem,
+) -> Result<(), ApplyError> {
+    let urls = &globals.geo_urls;
+    let fetcher = shared.fetcher.fetch_as(&globals.identity);
     match problem {
-        GeoProblem::Missing(file) => shared.geo.fetch_missing(file, &*shared.fetcher).await,
-        GeoProblem::Invalid(file) => shared.geo.replace_invalid(file, &*shared.fetcher).await,
+        GeoProblem::Missing(file) => shared.geo.fetch_missing(file, urls, &fetcher).await,
+        GeoProblem::Invalid(file) => shared.geo.replace_invalid(file, urls, &fetcher).await,
     }
     .map_err(ApplyError::from)
 }
@@ -545,18 +559,18 @@ pub(crate) async fn build(
     mut profile: Profile,
     selections: Arc<SelectionStore>,
 ) -> Result<Built, ApplyError> {
-    shared
-        .geo
-        .urls
-        .store(Arc::new(GeoUrls::from_config(&profile.geo)));
-    shared
-        .fetcher
-        .user_agent
-        .store(Arc::new(user_agent(&profile.general)));
     let trust = shared
         .trust
         .for_custom(profile.tls.custom_certificates.clone());
-    shared.fetcher.trust.store(trust.clone());
+    let globals = Globals {
+        geo_urls: Arc::new(GeoUrls::from_config(&profile.geo)),
+        identity: Arc::new(Identity {
+            user_agent: user_agent(&profile.general),
+            trust: trust.clone(),
+        }),
+        ip4p: profile.dialer_ip4p_convert,
+        unified_delay: profile.general.unified_delay,
+    };
 
     let store = Arc::new(RuleSetStore::new());
     let rule_providers = Arc::new(RuleProviders::new(
@@ -572,24 +586,18 @@ pub(crate) async fn build(
         carry_rule_sets(&rule_providers, previous);
     }
     let env = Arc::new(CompileEnv::new(shared.geo.store.clone(), store.clone()));
-    let program = compile_program(shared, &mut profile, &env).await?;
+    let program = compile_program(shared, &globals, &mut profile, &env).await?;
 
     let rules = Arc::new(DnsRules {
         geo: shared.geo.store.clone(),
         rule_sets: store,
     });
     let opts = sock_opts(&profile.general);
-    let dns = build_dns(shared, home, &profile, &rules, &trust, &opts).await?;
+    let dns = build_dns(shared, &globals, home, &profile, &rules, &trust, &opts).await?;
 
     let sniffer = Arc::new(sniffer_of(&profile.sniffer, rules.as_ref())?);
     let (profile, outbounds) =
         build_outbounds(shared, home, profile, selections, &dns, &trust, &opts).await?;
-
-    shared.sockets.set_ip4p(profile.dialer_ip4p_convert);
-    shared
-        .options
-        .unified_delay
-        .store(profile.general.unified_delay, Ordering::Relaxed);
 
     let warnings = warning_views(&profile, shared.android);
     log_warnings(&warnings);
@@ -602,6 +610,7 @@ pub(crate) async fn build(
         sniffer,
         shared.geo.store.clone(),
         shared.platform.clone(),
+        shared.scripts.clone(),
     ));
     let applied = Applied {
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
@@ -626,12 +635,15 @@ pub(crate) async fn build(
         deferred_geo,
         warnings,
         mitm: profile.mitm,
+        modules: profile.modules,
         trust,
+        globals,
     })
 }
 
 async fn build_dns(
     shared: &Shared,
+    globals: &Globals,
     home: &Arc<HomeDir>,
     profile: &Profile,
     rules: &Arc<DnsRules>,
@@ -652,11 +664,15 @@ async fn build_dns(
             sock_opts: opts.clone(),
             ipv6: profile.general.ipv6,
             store_fake_ip: profile.store_fake_ip,
+            tasks: shared.proxy_tasks.tasks(),
+            scripts: shared.scripts.clone(),
         };
         match Resolver::new(&profile.dns, &profile.hosts, deps) {
             Ok(resolver) => break resolver,
             Err(err) => match GeoProblem::in_dns(&err) {
-                Some(problem) if fetched.insert(problem) => fetch_geo(shared, problem).await?,
+                Some(problem) if fetched.insert(problem) => {
+                    fetch_geo(shared, globals, problem).await?;
+                }
                 _ => return Err(err.into()),
             },
         }
@@ -724,6 +740,7 @@ async fn build_outbounds(
         options: shared.options.clone(),
         home: home.clone(),
         trust: trust.clone(),
+        tasks: ctx.tasks.clone(),
         factory: Arc::new(ProxyFactory::new(ctx, capabilities())),
     };
     tokio::task::spawn_blocking(move || {
@@ -732,62 +749,6 @@ async fn build_outbounds(
     })
     .await
     .map_err(ApplyError::OutboundsTask)?
-}
-
-/// Everything an apply of `profile` warns about; `concord -t` reports the same list.
-pub(crate) fn warning_views(profile: &Profile, android: bool) -> Vec<WarningView> {
-    let mut warnings = profile
-        .report
-        .warnings
-        .iter()
-        .map(|warning| WarningView {
-            level: match warning.level {
-                concord_config::Level::Info => "info",
-                concord_config::Level::Warning => "warning",
-            },
-            code: warning.code,
-            path: warning.path.clone(),
-            message: warning.message.clone(),
-        })
-        .collect::<Vec<_>>();
-    warnings.extend(tun_congestion_warning(&profile.tun, android));
-    warnings.extend(tun_offload_warning(&profile.tun, TunDevice::OFFLOADS));
-    warnings
-}
-
-fn log_warnings(warnings: &[WarningView]) {
-    for warning in warnings {
-        if warning.level == "info" {
-            tracing::info!("[Config] {}: {}", warning.path, warning.message);
-        } else {
-            tracing::warn!("[Config] {}: {}", warning.path, warning.message);
-        }
-    }
-}
-
-/// Android takes the congestion control from the host's VPN options, not the profile.
-fn tun_congestion_warning(tun: &TunConfig, android: bool) -> Option<WarningView> {
-    let name = &tun.congestion_controller;
-    if !tun.enable || android || Congestion::parse(name).1 {
-        return None;
-    }
-    Some(WarningView {
-        level: "warning",
-        code: "not_applied",
-        path: "tun.congestion-controller".to_string(),
-        message: format!("{name} is not available, so cubic runs instead"),
-    })
-}
-
-/// The Linux device asks for offload whatever `gso` says, where sing-tun enables it only when
-/// asked (`tun_linux.go`); no other platform has it, in either core.
-fn tun_offload_warning(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
-    (tun.enable && offloads && tun.gso == Some(false)).then(|| WarningView {
-        level: "warning",
-        code: "not_applied",
-        path: "tun.gso".to_string(),
-        message: "offload is used whenever the device supports it".to_string(),
-    })
 }
 
 fn user_agent(general: &General) -> String {
@@ -826,28 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_tun_congestion_control_is_reported() {
-        let mut tun = TunConfig {
-            enable: true,
-            congestion_controller: "bbr".into(),
-            ..TunConfig::default()
-        };
-        let warning = tun_congestion_warning(&tun, false).unwrap();
-        assert_eq!(
-            (warning.code, warning.path.as_str()),
-            ("not_applied", "tun.congestion-controller")
-        );
-        assert!(tun_congestion_warning(&tun, true).is_none());
-        for name in ["", "cubic", "Reno"] {
-            tun.congestion_controller = name.into();
-            assert!(tun_congestion_warning(&tun, false).is_none(), "{name}");
-        }
-        tun.congestion_controller = "bbr3".into();
-        tun.enable = false;
-        assert!(tun_congestion_warning(&tun, false).is_none());
-    }
-
-    #[test]
     fn the_lan_keys_reach_the_listen_spec() {
         let mut general = General {
             allow_lan: true,
@@ -862,24 +801,5 @@ mod tests {
         assert_eq!(spec.lan_disallowed_ips.len(), 1);
         general.lan_allowed_ips.clear();
         assert!(listen_spec(&general).lan_allowed_ips.is_empty());
-    }
-
-    #[test]
-    fn only_turning_linux_offload_off_is_reported() {
-        let mut tun = TunConfig {
-            enable: true,
-            gso: Some(false),
-            ..TunConfig::default()
-        };
-        let warning = tun_offload_warning(&tun, true).unwrap();
-        assert_eq!(
-            (warning.code, warning.path.as_str()),
-            ("not_applied", "tun.gso")
-        );
-        assert!(tun_offload_warning(&tun, false).is_none());
-        for gso in [None, Some(true)] {
-            tun.gso = gso;
-            assert!(tun_offload_warning(&tun, true).is_none(), "{gso:?}");
-        }
     }
 }

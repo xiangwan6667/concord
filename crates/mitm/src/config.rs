@@ -55,8 +55,8 @@ struct LineRead {
     unread: bool,
 }
 
-/// The list's key, the line's index in it and its text.
-type Visit<'a> = dyn FnMut(&'static str, usize, &str, LineRead) + 'a;
+/// The list, then the line's index, text and module.
+type Visit<'a> = dyn FnMut(&'static str, usize, &str, Option<&str>, LineRead) + 'a;
 
 fn items<T>(read: &Items<T>, view: Option<LineView>) -> LineRead {
     LineRead {
@@ -87,10 +87,16 @@ fn each<T>(
     key: &'static str,
     lines: &[MitmLine<T>],
     visit: &mut Visit<'_>,
-    mut read: impl FnMut(&T) -> LineRead,
+    mut read: impl FnMut(&T, Option<&Arc<str>>) -> LineRead,
 ) {
     for line in lines {
-        visit(key, line.index, &line.text, read(&line.read));
+        visit(
+            key,
+            line.index,
+            &line.text,
+            line.origin.as_deref(),
+            read(&line.read, line.origin.as_ref()),
+        );
     }
 }
 
@@ -122,20 +128,31 @@ impl Config {
 
     /// Puts each line of `def` in force, list by list, and hands it with how it read to `visit`.
     fn add_lines(&mut self, def: &MitmDef, env: &ParseEnv, visit: &mut Visit<'_>) {
-        each("hostname", &def.hostname, visit, |read| {
+        each("hostname", &def.hostname, visit, |read, _| {
             read_hosts(&mut self.hosts, read)
         });
+        each(
+            "hostname-disabled",
+            &def.hostname_disabled,
+            visit,
+            |read, _| {
+                let disabled = HostList::from(read.items.clone());
+                let view = disabled.view();
+                self.hosts.remove(&disabled);
+                items(read, view)
+            },
+        );
         each(
             "skip-server-cert-verify-hostname",
             &def.skip_server_cert_verify_hostname,
             visit,
-            |read| read_hosts(&mut self.skip_verify_hosts, read),
+            |read, _| read_hosts(&mut self.skip_verify_hosts, read),
         );
         each(
             "client-source-address",
             &def.client_source_address,
             visit,
-            |read| {
+            |read, _| {
                 let entries = self.sources.add(&read.items);
                 let view =
                     (!entries.is_empty()).then_some(LineView::Sources(SourcesView { entries }));
@@ -143,45 +160,62 @@ impl Config {
             },
         );
         let rules = &mut self.rules;
-        each("url-rewrite", &def.url_rewrite, visit, |read| {
-            compiled(read, compile_url_rewrite, |rule| {
+        each("url-rewrite", &def.url_rewrite, visit, |read, module| {
+            compiled(read, compile_url_rewrite, |mut rule| {
+                rule.module = module.cloned();
                 let view = rule.view();
                 rules.url_rewrites.push(rule);
                 view
             })
         });
-        each("header-rewrite", &def.header_rewrite, visit, |read| {
-            compiled(read, compile_header_rewrite, |rule| {
-                let view = rule.view();
-                rules.header_rewrites.push(rule);
-                view
-            })
-        });
-        each("body-rewrite", &def.body_rewrite, visit, |read| {
-            compiled(read, compile_body_rewrite, |rule| {
+        each(
+            "header-rewrite",
+            &def.header_rewrite,
+            visit,
+            |read, module| {
+                compiled(read, compile_header_rewrite, |mut rule| {
+                    rule.module = module.cloned();
+                    let view = rule.view();
+                    rules.header_rewrites.push(rule);
+                    view
+                })
+            },
+        );
+        each("body-rewrite", &def.body_rewrite, visit, |read, module| {
+            let body = |def: &_| compile_body_rewrite(def, &env.resources);
+            compiled(read, body, |mut rule| {
+                rule.module = module.cloned();
                 let view = rule.view();
                 rules.body_rewrites.push(Arc::new(rule));
                 view
             })
         });
         let local = |def: &_| compile_map_local(def, &env.resources);
-        each("map-local", &def.map_local, visit, |read| {
-            compiled(read, local, |(rule, view)| {
+        each("map-local", &def.map_local, visit, |read, module| {
+            compiled(read, local, |(mut rule, view)| {
+                rule.module = module.cloned();
                 rules.map_locals.push(rule);
                 view
             })
         });
-        each("request-body-mock", &def.request_body_mock, visit, |read| {
-            compiled(read, local, |(rule, view)| {
-                rules.request_mocks.push(rule);
-                view
-            })
-        });
-        each("script", &def.script, visit, |read| {
+        each(
+            "request-body-mock",
+            &def.request_body_mock,
+            visit,
+            |read, module| {
+                compiled(read, local, |(mut rule, view)| {
+                    rule.module = module.cloned();
+                    rules.request_mocks.push(rule);
+                    view
+                })
+            },
+        );
+        each("script", &def.script, visit, |read, module| {
             compiled(
                 read,
                 |def| compile_script(def, &env.resources, &env.scripts),
-                |script| {
+                |mut script| {
+                    script.module = module.cloned();
                     let view = script.view();
                     rules.scripts.push(Arc::new(script));
                     view
@@ -200,14 +234,19 @@ impl Config {
     pub(crate) fn compile(def: MitmDef, env: &ParseEnv, unread: bool) -> (Config, Vec<String>) {
         let mut config = Config::empty(&def);
         let mut errors = Vec::new();
-        config.add_lines(&def, env, &mut |key, _, text, read| {
+        config.add_lines(&def, env, &mut |key, _, text, origin, read| {
             if let Some(err) = read.error
                 && (unread || !read.unread)
             {
-                errors.push(format!("{key} {}: {err}", quote(text)));
+                let line = format!("{key} {}: {err}", quote(text));
+                errors.push(match origin {
+                    Some(module) => format!("module {module}: {line}"),
+                    None => line,
+                });
             }
         });
         env.scripts.keep(&config.rules.scripts);
+        config.rules.index();
         config.plain_http = config.rules.acts_on_requests();
         config.def = def;
         (config, errors)
@@ -241,9 +280,13 @@ pub struct LineEntry {
 }
 
 pub fn check(raw: &RawConfig, env: &ParseEnv) -> Validation {
+    check_def(&MitmDef::read(raw), env)
+}
+
+pub(crate) fn check_def(def: &MitmDef, env: &ParseEnv) -> Validation {
     let mut validation = Validation::default();
     let mut scratch = Config::empty(&MitmDef::default());
-    scratch.add_lines(&MitmDef::read(raw), env, &mut |key, index, _, read| {
+    scratch.add_lines(def, env, &mut |key, index, _, _, read| {
         if let Some(err) = read.error {
             let issue = Issue {
                 index,
@@ -310,7 +353,7 @@ mod tests {
     fn check_names_the_item_of_a_hostname_line() {
         let (_home, env) = env();
         let raw = RawConfig {
-            hostname: lines(&["b.com", "a.com, bad host"]),
+            hostname: lines(&["b.test", "a.test, bad host"]),
             ..RawConfig::default()
         };
         let issues = check(&raw, &env).issues;
@@ -368,6 +411,25 @@ mod tests {
         assert!(errors[0].starts_with("map-local"), "{}", errors[0]);
         let (_, errors) = Config::parse(raw, &env);
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn a_line_a_module_wrote_names_the_module() {
+        let (_home, env) = env();
+        let raw = RawConfig {
+            enable: true,
+            map_local: lines(&["^x data=missing.json"]),
+            ..RawConfig::default()
+        };
+        let mut def = MitmDef::read(&raw);
+        def.mark_origin(&"Sample (7)".into());
+        let (_, errors) = Config::compile(def, &env, false);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("module Sample (7): map-local"),
+            "{}",
+            errors[0]
+        );
     }
 
     #[test]

@@ -10,18 +10,20 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, V
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 
-use crate::body::{Body, Buffered, Tap, buffer_body, empty, failing, full};
-use crate::capture::{PHASE_REQUEST, PHASE_RESPONSE};
-use crate::exchange::{OutRequest, ReplyError, Sent, Target, has_response_body, set_length};
+use crate::body::{Body, Buffered, Tap, buffer_body, empty, failing, file_body, full, full_with};
+use crate::capture::{Cap, PHASE_REQUEST, PHASE_RESPONSE};
+use crate::exchange::{
+    OutRequest, ReplyError, Sent, Target, Unsent, has_response_body, set_length,
+};
 use crate::headers::{
     head_text, is_grpc, parse_head, remove_hop_by_hop, response_head, text, version_text, with_host,
 };
 use crate::heads::Heads;
 use crate::limits::{BODY_WAIT, PRESSURE_NO_BODIES};
 use crate::pattern::Pattern;
-use crate::rules::BodyRewrite;
+use crate::rules::{BodyRewrite, HeaderRewrite, LocalBody};
 use crate::script::DEFAULT_SCRIPT_TIMEOUT;
-use crate::session::{PoolKey, Sender, Session};
+use crate::session::{PoolKey, Routed, Sender, Session};
 use crate::target::TargetUrl;
 use http_body_util::BodyExt;
 
@@ -52,37 +54,52 @@ impl Session {
             )
             .boxed_unsync();
         }
-        cap.sent(&out.url.raw, with_host(&out.headers, &out.host_header()));
+        cap.sent(&out.url.raw, || with_host(&out.headers, &out.host_header()));
+    }
+
+    /// Header Rewrite comes first, as in Surge, so a URL rewrite and Map Local see its result.
+    pub(crate) fn rewrite_request_headers(&self, out: &mut OutRequest, target: &Target) {
+        let header_rules = {
+            let request = || request_text(out, target.version);
+            let heads = Heads::new(Some(&request), None);
+            self.core
+                .config
+                .rules
+                .header_rewrites_for(&out.url.raw, false, &heads)
+        };
+        let rewritten =
+            apply_header_rules(header_rules, &target.cap, PHASE_REQUEST, |rule| match rule
+                .whole_head()
+            {
+                Some((pattern, with)) => replace_request_head(out, target.version, pattern, with),
+                None => rule.apply(&mut out.headers),
+            });
+        if rewritten {
+            tracing::info!("[MITM] rewrite request headers of {}", out.url.raw);
+        }
     }
 
     async fn apply_request_rules(self: &Arc<Self>, out: &mut OutRequest, target: &mut Target) {
         let rules = &self.core.config.rules;
         let max_body = self.core.config.limits.max_body_size;
         let address = out.url.raw.clone();
-        let (header_rules, mock, body_rules, script) = {
+        let (mock, body_rules, script) = {
             let request = || request_text(out, target.version);
             let heads = Heads::new(Some(&request), None);
             (
-                rules.header_rewrites_for(&address, false, &heads),
                 rules.request_mock(&address, &heads),
                 rules.body_rewrites_for(&address, false, &heads),
                 rules.script_for(&address, false, &heads),
             )
         };
-        let mut rewritten = false;
-        for rule in header_rules {
-            rewritten |= match rule.whole_head() {
-                Some((pattern, with)) => replace_request_head(out, target.version, pattern, with),
-                None => rule.apply(&mut out.headers),
-            };
-        }
-        if rewritten {
-            target.cap.note("header-rewrite", PHASE_REQUEST, "");
-            tracing::info!("[MITM] rewrite request headers of {address}");
-        }
         if let Some(mock) = mock {
-            mock_body(out, &mock.header, &mock.body);
-            target.cap.note("request-body-mock", PHASE_REQUEST, "");
+            mock_body(out, &mock.header, &mock.body).await;
+            target.cap.note(
+                "request-body-mock",
+                PHASE_REQUEST,
+                "",
+                mock.module.as_deref(),
+            );
             tracing::info!("[MITM] mock the request body of {address}");
         }
         let grpc = is_grpc(&out.headers);
@@ -95,10 +112,11 @@ impl Session {
                 .await
         {
             let body = std::mem::replace(&mut out.body, empty());
+            let notes = body_notes(&target.cap, &body_rules);
             match rewrite_body(&mut out.headers, body, out.length, max_body, body_rules).await {
                 Ok((body, length)) => {
                     out.set_body(body, length);
-                    target.cap.note("body-rewrite", PHASE_REQUEST, "");
+                    note_body(&target.cap, PHASE_REQUEST, notes);
                     tracing::info!("[MITM] rewrite request body of {address}");
                 }
                 Err(err) => {
@@ -180,11 +198,13 @@ impl Session {
         let address = sent.url.raw.clone();
         let (header_rules, body_rules, script) = {
             let request = || {
-                let line = format!(
-                    "{} {} {}",
-                    sent.method, sent.url.path_and_query, target.version
-                );
-                head_text(&line, &sent.host, &sent.headers)
+                request_head_text(
+                    &sent.method,
+                    &sent.url,
+                    target.version,
+                    &sent.host,
+                    &sent.headers,
+                )
             };
             let response = || response_head(head.status, version_text(head.version), &head.headers);
             let heads = Heads::new(Some(&request), Some(&response));
@@ -194,15 +214,14 @@ impl Session {
                 rules.script_for(&address, true, &heads),
             )
         };
-        let mut rewritten = false;
-        for rule in header_rules {
-            rewritten |= match rule.whole_head() {
+        let rewritten =
+            apply_header_rules(header_rules, &target.cap, PHASE_RESPONSE, |rule| match rule
+                .whole_head()
+            {
                 Some((pattern, with)) => replace_response_head(head, pattern, with),
                 None => rule.apply(&mut head.headers),
-            };
-        }
+            });
         if rewritten {
-            target.cap.note("header-rewrite", PHASE_RESPONSE, "");
             tracing::info!("[MITM] rewrite response headers of {address}");
         }
         if head.status == StatusCode::SWITCHING_PROTOCOLS {
@@ -218,11 +237,12 @@ impl Session {
                 .await
         {
             let source = std::mem::replace(body, empty());
+            let notes = body_notes(&target.cap, &body_rules);
             let (rewritten, length) =
                 rewrite_body(&mut head.headers, source, length, max_body, body_rules).await?;
             *body = rewritten;
             set_length(&mut head.headers, length);
-            target.cap.note("body-rewrite", PHASE_RESPONSE, "");
+            note_body(&target.cap, PHASE_RESPONSE, notes);
             tracing::info!("[MITM] rewrite response body of {address}");
         }
         if let Some(script) = script {
@@ -232,17 +252,34 @@ impl Session {
         Ok(())
     }
 
-    /// Sends the request to its server on a connection from the pool, a fresh
-    /// one if a reused one turns out to be gone.
+    /// Sends a request upstream by its own route when it needs one.
     pub(crate) async fn round_trip(
         &self,
         out: OutRequest,
         target: &Target,
+    ) -> Result<(Response<Incoming>, Option<OnUpgrade>), Unsent> {
+        let routed = self.route_request(&out, target).await?;
+        self.send_upstream(out, target, routed)
+            .await
+            .map_err(|err| Unsent::Failed(err.to_string()))
+    }
+
+    /// Sends the request to its server on a connection from the pool, a fresh
+    /// one if a reused one turns out to be gone.
+    async fn send_upstream(
+        &self,
+        out: OutRequest,
+        target: &Target,
+        mut routed: Option<Routed>,
     ) -> io::Result<(Response<Incoming>, Option<OnUpgrade>)> {
         let key = PoolKey {
             https: out.url.https,
             host: out.url.host.to_ascii_lowercase(),
             port: out.url.port,
+            route: routed
+                .as_ref()
+                .and_then(|routed| routed.route.as_ref())
+                .map(|route| route.chain.clone()),
         };
         let cap = &target.cap;
         let authority = out.host_header();
@@ -251,7 +288,9 @@ impl Session {
         let mut request = build_request(out, target.http1)?;
         let mut attempt = 0;
         loop {
-            let (mut conn, reused) = self.connection_for(&key, target.http1, cap).await?;
+            let (mut conn, reused) = self
+                .connection_for(&key, target.http1, cap, routed.as_mut())
+                .await?;
             adapt(&mut request, conn.is_h2(), https, &authority, &path)?;
             let sent = match &mut conn.sender {
                 Sender::H1(sender) => sender.try_send_request(request).await,
@@ -282,7 +321,20 @@ impl Session {
 }
 
 /// Sends `body` in place of the request's own, a request that had none included.
-fn mock_body(out: &mut OutRequest, header: &HeaderMap, body: &[u8]) {
+async fn mock_body(out: &mut OutRequest, header: &HeaderMap, body: &LocalBody) {
+    let (body, len) = match body {
+        LocalBody::Bytes(bytes) => (full(bytes.clone()), bytes.len() as u64),
+        LocalBody::File(path) => match file_body(path).await {
+            Ok(opened) => opened,
+            Err(err) => {
+                tracing::warn!(
+                    "[MITM] request-body-mock {} cannot be read: {err}",
+                    path.display()
+                );
+                return;
+            }
+        },
+    };
     for name in header.keys() {
         out.headers.remove(name);
     }
@@ -291,16 +343,31 @@ fn mock_body(out: &mut OutRequest, header: &HeaderMap, body: &[u8]) {
     }
     out.headers.remove(CONTENT_ENCODING);
     out.headers.remove(TRANSFER_ENCODING);
-    out.set_body(
-        full(Bytes::copy_from_slice(body)),
-        u64::try_from(body.len()).ok(),
-    );
+    out.set_body(body, Some(len));
     out.has_body = true;
 }
 
-fn request_text(out: &OutRequest, version: &str) -> String {
-    let line = format!("{} {} {version}", out.method, out.url.path_and_query);
-    head_text(&line, &out.host_header(), &out.headers)
+/// The head of a request as Quantumult X's `url-and-header` reads it: the request line, the
+/// host, then every header as `Name: value`, each line ending in CRLF, and the blank line.
+pub(crate) fn request_text(out: &OutRequest, version: &str) -> String {
+    request_head_text(
+        &out.method,
+        &out.url,
+        version,
+        &out.host_header(),
+        &out.headers,
+    )
+}
+
+fn request_head_text(
+    method: &Method,
+    url: &TargetUrl,
+    version: &str,
+    host: &str,
+    headers: &HeaderMap,
+) -> String {
+    let line = format!("{method} {} {version}", url.path_and_query);
+    head_text(&line, host, headers)
 }
 
 /// The rewritten request line moves the request to another method and path on the same
@@ -431,6 +498,47 @@ fn adapt(
     Ok(())
 }
 
+/// Applies each rule with `apply`, noting the ones that changed the head; true if any did.
+fn apply_header_rules(
+    rules: Vec<&HeaderRewrite>,
+    cap: &Cap,
+    phase: &str,
+    mut apply: impl FnMut(&HeaderRewrite) -> bool,
+) -> bool {
+    let mut rewritten = false;
+    for rule in rules {
+        if apply(rule) {
+            rewritten = true;
+            if cap.is_some() {
+                cap.note(
+                    "header-rewrite",
+                    phase,
+                    &rule.note(),
+                    rule.module.as_deref(),
+                );
+            }
+        }
+    }
+    rewritten
+}
+
+/// Read before the rules go to the rewrite, and only while capture is on.
+fn body_notes(cap: &Cap, rules: &[Arc<BodyRewrite>]) -> Vec<(String, Option<Arc<str>>)> {
+    if !cap.is_some() {
+        return Vec::new();
+    }
+    rules
+        .iter()
+        .map(|rule| (rule.note(), rule.module.clone()))
+        .collect()
+}
+
+fn note_body(cap: &Cap, phase: &str, notes: Vec<(String, Option<Arc<str>>)>) {
+    for (detail, module) in notes {
+        cap.note("body-rewrite", phase, &detail, module.as_deref());
+    }
+}
+
 /// A body over the limit, not UTF-8, or in an encoding it cannot decode is
 /// passed on unchanged.
 pub(crate) async fn rewrite_body(
@@ -442,10 +550,10 @@ pub(crate) async fn rewrite_body(
 ) -> io::Result<(Body, Option<u64>)> {
     match buffer_body(headers, body, length, limit).await? {
         Buffered::Rest { body, length } => Ok((body, length)),
-        Buffered::Whole(data) => {
+        Buffered::Whole(data, trailers) => {
             let data = apply_off_runtime(Bytes::from(data), rules, DEFAULT_SCRIPT_TIMEOUT).await;
             let length = data.len() as u64;
-            Ok((full(data), Some(length)))
+            Ok((full_with(data, trailers), Some(length)))
         }
     }
 }

@@ -1,3 +1,5 @@
+use concord_common::exchange_query::{ExchangeQuery, StatusClass};
+
 use super::*;
 
 /// A bare hostname covers 443 and 80 only, and the origins here are on free ports.
@@ -70,6 +72,67 @@ async fn mitm_rewrites_plain_http_on_the_way_through() {
 
     let other = http_through(rig.mixed, server, "not-matched.test", "/kept").await;
     assert!(other.is_empty() || other.starts_with("HTTP"), "{other}");
+    rig.engine.shutdown().await;
+}
+
+/// A request through the mixed port's HTTP proxy, with `auth` as its extra header lines.
+async fn http_proxy(mixed: u16, target: SocketAddr, path: &str, auth: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed))
+        .await
+        .unwrap();
+    let port = target.port();
+    stream
+        .write_all(
+            format!(
+                "GET http://mitm.test:{port}{path} HTTP/1.1\r\nHost: mitm.test:{port}\r\n{auth}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = timeout(PATIENCE, stream.read_to_end(&mut response))
+        .await
+        .expect("no HTTP answer");
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_leaves_the_hosts_own_requests_alone() {
+    let (server, _) = http_server(HashMap::from([("/kept", "from the server".to_string())])).await;
+    let rig = Rig::new();
+    let config = format!(
+        "hosts:\n  mitm.test: 127.0.0.1\n{}rules:\n  - MATCH,DIRECT\n",
+        mitm_section(
+            server.port(),
+            "  url-rewrite:\n    - ^http://mitm\\.test:\\d+/kept$ - reject\n"
+        )
+    );
+    rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
+    rig.engine
+        .update(UpdateRequest {
+            host_credential: Some("flclash:s3cret".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let own = "Proxy-Authorization: Basic ZmxjbGFzaDpzM2NyZXQ=\r\n";
+    let other = "Proxy-Authorization: Basic ZmxjbGFzaDpndWVzcw==\r\n";
+
+    let body = http_proxy(rig.mixed, server, "/kept", own).await;
+    assert!(body.ends_with("from the server"), "{body}");
+    for auth in ["", other] {
+        let body = http_proxy(rig.mixed, server, "/kept", auth).await;
+        assert!(!body.contains("from the server"), "{auth:?}: {body}");
+    }
+
+    rig.apply(&config).await.unwrap();
+    let body = http_proxy(rig.mixed, server, "/kept", own).await;
+    assert!(
+        body.ends_with("from the server"),
+        "an apply keeps it: {body}"
+    );
     rig.engine.shutdown().await;
 }
 
@@ -186,8 +249,8 @@ async fn mitm_decrypts_a_listed_host_under_its_own_certificate() {
     let server = tls_server("over tls").await;
     let rig = Rig::new();
     let info = rig.engine.mitm().generate_certificate().unwrap();
-    let fingerprint = info["fingerprint"].as_str().unwrap().to_string();
-    let certificate_pem = info["pem"].as_str().unwrap().to_string();
+    let fingerprint = info.fingerprint;
+    let certificate_pem = info.pem;
     let config = format!(
         "hosts:\n  mitm.test: 127.0.0.1\n{}rules:\n  - MATCH,DIRECT\n",
         mitm_section(
@@ -259,7 +322,7 @@ async fn mitm_decrypts_a_listed_host_under_its_own_certificate() {
 
 /// An HTTPS origin that keeps its connections open and answers the path and
 /// the `X-Mitm` header of each request.
-async fn tls_echo_server() -> SocketAddr {
+pub(super) async fn tls_echo_server() -> SocketAddr {
     let certified = rcgen::generate_simple_self_signed(vec!["origin.test".to_string()]).unwrap();
     let key =
         rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
@@ -409,10 +472,10 @@ async fn mitm_makes_its_certificate_on_request_and_its_leaves_verify() {
     );
     let generated = rig.engine.mitm().generate_certificate().unwrap();
     let info = rig.engine.mitm().certificate().unwrap().unwrap();
-    assert_eq!(info["fingerprint"], generated["fingerprint"]);
+    assert_eq!(info.fingerprint, generated.fingerprint);
     assert!(rig.home.path().join("mitm/ca.crt").exists());
     let leaf = rig.engine.mitm().issue_certificate("check.test").unwrap();
-    verify_leaf(info["pem"].as_str().unwrap(), &leaf, "check.test").unwrap();
+    verify_leaf(&info.pem, &leaf, "check.test").unwrap();
 
     let validation = rig
         .engine
@@ -422,20 +485,15 @@ async fn mitm_makes_its_certificate_on_request_and_its_leaves_verify() {
             "url-rewrite": ["^ok _ reject", "(broken _ reject", "# note"],
         }))
         .unwrap();
-    let issues = validation["issues"].as_object().unwrap();
+    let issues = &validation.issues;
     assert_eq!(issues.len(), 1, "{issues:?}");
-    let listed = issues["url-rewrite"].as_array().unwrap();
-    assert_eq!(
-        (listed.len(), &listed[0]["index"]),
-        (1, &serde_json::json!(1))
-    );
-    let read: Vec<&serde_json::Value> = validation["views"]["url-rewrite"]
-        .as_array()
-        .unwrap()
+    let listed = &issues["url-rewrite"];
+    assert_eq!((listed.len(), listed[0].index), (1, 1));
+    let read: Vec<usize> = validation.views["url-rewrite"]
         .iter()
-        .map(|entry| &entry["index"])
+        .map(|entry| entry.index)
         .collect();
-    assert_eq!(read, [&serde_json::json!(0)]);
+    assert_eq!(read, [0]);
 }
 
 async fn decrypting_rig(rules: &str, lines: &str, capture: bool) -> (Rig, SocketAddr, String) {
@@ -448,7 +506,7 @@ async fn decrypting_rig(rules: &str, lines: &str, capture: bool) -> (Rig, Socket
             server.port(),
             &format!(
                 "  ca-fingerprint: {}\n  skip-server-cert-verify: true\n{lines}",
-                info["fingerprint"].as_str().unwrap()
+                info.fingerprint
             )
         )
     );
@@ -463,7 +521,38 @@ async fn decrypting_rig(rules: &str, lines: &str, capture: bool) -> (Rig, Socket
     .await
     .unwrap();
     rig.engine.start_listeners().await;
-    (rig, server, info["pem"].as_str().unwrap().to_string())
+    (rig, server, info.pem)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_decrypts_under_its_pinned_ca_only_while_the_host_finds_it_trusted() {
+    let (rig, server, ca) = decrypting_rig("  - MATCH,DIRECT\n", "", false).await;
+    let fingerprint = rig
+        .engine
+        .mitm()
+        .certificate()
+        .unwrap()
+        .unwrap()
+        .fingerprint;
+    for (trusted, decrypts) in [
+        (Some(String::new()), false),
+        (Some(fingerprint), true),
+        (None, true),
+    ] {
+        rig.engine
+            .update(UpdateRequest {
+                options: Some(CoreOptions {
+                    mitm_trusted_ca: trusted.clone(),
+                    ..CoreOptions::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let through = tls_through(rig.mixed, "mitm.test", server.port(), &ca).await;
+        assert_eq!(through.is_ok(), decrypts, "{trusted:?}");
+    }
+    rig.engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -491,41 +580,60 @@ async fn mitm_captures_the_exchanges_of_a_decrypted_connection() {
         .find(|record| record.mitm.load(Ordering::SeqCst))
         .expect("no connection is marked as decrypted");
     let id = decrypted.id.clone();
-    let mut list = serde_json::Value::Null;
+    let mut list = None;
     assert!(
         eventually(|| {
-            list = rig.engine.mitm().exchanges(&id).unwrap();
-            list["exchanges"]
-                .as_array()
-                .is_some_and(|all| all.len() == 1 && all[0].get("pending").is_none())
+            let read = rig.engine.mitm().exchanges(&id).unwrap();
+            let done = read.list.exchanges.len() == 1 && !read.list.exchanges[0].pending;
+            list = Some(read);
+            done
         })
         .await,
-        "exchanges of {id}: {list}"
+        "exchanges of {id}: {:?}",
+        list.map(|read| read.list)
     );
+    let list = list.unwrap();
+    assert_eq!((list.list.capturing, list.closed), (true, false));
+    let exchange_id = list.list.exchanges[0].id;
+    let answer = rig
+        .engine
+        .mitm()
+        .query(&ExchangeQuery {
+            facets: true,
+            rate_from_ms: Some(0),
+            ..ExchangeQuery::default()
+        })
+        .unwrap();
+    let page = answer
+        .exchanges
+        .iter()
+        .find(|summary| summary.id == exchange_id)
+        .expect("the decrypted request is in the capture");
     assert_eq!(
-        (&list["capturing"], &list["closed"]),
-        (&serde_json::json!(true), &serde_json::json!(false))
+        (page.host.as_str(), page.path.as_str(), page.status_class),
+        ("mitm.test", "/page", StatusClass::Success)
     );
-    let exchange_id = list["exchanges"][0]["id"].as_i64().unwrap();
-    let found = rig.engine.mitm().exchange(exchange_id).unwrap();
-    assert_eq!(found["connection"], serde_json::json!(id));
-    assert_eq!(found["status"], 200);
-    assert_eq!(
-        found["request-header"]["X-Mitm"],
-        serde_json::json!(["yes"])
-    );
-    let body = rig.engine.mitm().body(exchange_id, true).unwrap();
-    assert_eq!(body["data"], "L3BhZ2V8eWVz", "base64 of /page|yes");
+    assert_eq!(page.connection_id, Some(decrypted.seq));
+    assert_eq!(answer.facets.unwrap().method.get("GET"), Some(&2));
+    let found = rig.engine.mitm().exchange(exchange_id).unwrap().unwrap();
+    assert_eq!(found.connection, id);
+    assert_eq!(found.summary.status, 200);
+    assert_eq!(found.request_header["X-Mitm"], ["yes"]);
+    let body = rig.engine.mitm().body(exchange_id, true).unwrap().unwrap();
+    assert_eq!(body.data, b"/page|yes");
 
     drop(stream);
     assert!(
-        eventually(|| rig.engine.mitm().exchanges(&id).unwrap()["closed"] == true).await,
+        eventually(|| rig.engine.mitm().exchanges(&id).unwrap().closed).await,
         "{id} is still listed open"
     );
     assert_eq!(
-        rig.engine.mitm().exchanges(&id).unwrap()["exchanges"]
-            .as_array()
+        rig.engine
+            .mitm()
+            .exchanges(&id)
             .unwrap()
+            .list
+            .exchanges
             .len(),
         1
     );
@@ -562,12 +670,17 @@ async fn mitm_lists_the_requests_it_answers_or_the_rules_reject() {
     let mut listed: Vec<(String, String)> = rejected
         .iter()
         .filter_map(|record| {
-            let list = rig.engine.mitm().exchanges(&record.id).unwrap();
-            let exchanges = list["exchanges"].as_array()?;
+            let exchanges = rig
+                .engine
+                .mitm()
+                .exchanges(&record.id)
+                .unwrap()
+                .list
+                .exchanges;
             (exchanges.len() == 1).then(|| {
                 (
                     format!("{}({})", record.rule, record.rule_payload),
-                    exchanges[0]["url"].as_str().unwrap().to_string(),
+                    exchanges[0].url.clone(),
                 )
             })
         })
@@ -576,8 +689,11 @@ async fn mitm_lists_the_requests_it_answers_or_the_rules_reject() {
     assert_eq!(
         listed,
         vec![
-            ("()".to_string(), format!("https://mitm.test:{port}/ad")),
             ("DstPort(1)".to_string(), "https://127.0.0.1:1/".to_string()),
+            (
+                "URL-REWRITE(/ad$)".to_string(),
+                format!("https://mitm.test:{port}/ad")
+            ),
         ]
     );
     rig.engine.shutdown().await;
@@ -627,7 +743,7 @@ impl Association {
 }
 
 /// A nameserver that answers every A query with the loopback address.
-async fn loopback_nameserver() -> SocketAddr {
+pub(super) async fn nameserver_answering(ip: [u8; 4]) -> SocketAddr {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
@@ -645,8 +761,8 @@ async fn loopback_nameserver() -> SocketAddr {
             answer[2..4].copy_from_slice(&[0x81, 0x80]);
             answer[6..12].copy_from_slice(&[0, u8::from(is_a), 0, 0, 0, 0]);
             if is_a {
-                answer
-                    .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                answer.extend_from_slice(&ip);
             }
             let _ = socket.send_to(&answer, from).await;
         }
@@ -658,7 +774,7 @@ async fn loopback_nameserver() -> SocketAddr {
 async fn mitm_drops_quic_to_a_listed_host_by_name_or_fake_ip() {
     let echo = udp_echo().await;
     let port = echo.port();
-    let nameserver = loopback_nameserver().await;
+    let nameserver = nameserver_answering([127, 0, 0, 1]).await;
     let dns = free_port();
     let rig = Rig::new();
     let info = rig.engine.mitm().generate_certificate().unwrap();
@@ -666,7 +782,7 @@ async fn mitm_drops_quic_to_a_listed_host_by_name_or_fake_ip() {
         "dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - {nameserver}\n\
          mitm:\n  enable: true\n  hostname: ['quic.test:{port}', 'faked.test:{port}']\n  ca-fingerprint: {}\n\
          rules:\n  - MATCH,DIRECT\n",
-        info["fingerprint"].as_str().unwrap()
+        info.fingerprint
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
@@ -733,8 +849,8 @@ async fn mitm_tasks_follow_the_core_and_reach_the_network() {
     .await
     .unwrap();
     let output = rig.engine.mitm().run_script("Tool").await.unwrap();
-    assert_eq!(output["result"], r#"{"title":"button"}"#, "{output}");
-    assert_eq!(output["logs"], serde_json::json!(["pong"]));
+    assert_eq!(output.result, r#"{"title":"button"}"#, "{output:?}");
+    assert_eq!(output.logs, ["pong"]);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     rig.engine.network_changed();
@@ -761,6 +877,108 @@ async fn mitm_tasks_follow_the_core_and_reach_the_network() {
         hits.load(Ordering::SeqCst),
         3,
         "an event script ran after the stop"
+    );
+    rig.engine.shutdown().await;
+}
+
+/// Resident memory of the whole test process, client and origin included, in MiB.
+fn resident_mib() -> f64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap()
+        / 1024.0
+}
+
+/// What `leaks` counts as allocated and not freed, which RSS on macOS does not show: its
+/// allocator keeps freed pages resident.
+fn live_heap() -> Option<String> {
+    let out = std::process::Command::new("leaks")
+        .args([std::process::id().to_string(), "-quiet".to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|line| line.contains("nodes malloced"))?;
+    Some(
+        line.split_once(": ")
+            .map_or(line, |(_, rest)| rest)
+            .to_string(),
+    )
+}
+
+/// Whether held decrypted sessions grow as they carry requests, and whether memory comes
+/// back to a level when they close: `MM_ROUNDS` rounds of opening `MM_SESSIONS` sessions, one
+/// request on each `MM_REQUESTS` times over, then closing them all. Run by hand:
+/// `cargo test -p concord-engine --release --test e2e held_sessions -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement, run by hand"]
+async fn held_sessions_neither_grow_nor_stay_once_closed() {
+    let env = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let (sessions, requests, rounds) = (
+        env("MM_SESSIONS", 300),
+        env("MM_REQUESTS", 20),
+        env("MM_ROUNDS", 4),
+    );
+    let (rig, server, ca) = decrypting_rig("  - MATCH,DIRECT\n", "", false).await;
+    let port = server.port();
+    let mut warm = tls_through(rig.mixed, "mitm.test", port, &ca)
+        .await
+        .unwrap();
+    assert_eq!(exchange(&mut warm, "mitm.test", port, "/").await.0, 200);
+    drop(warm);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The rig keeps every event it is sent, records of closed connections included.
+    lock(&rig.events.seen).clear();
+    let start = resident_mib();
+    let mut closed = Vec::new();
+    for round in 0..rounds {
+        let mut held = Vec::with_capacity(sessions);
+        for _ in 0..sessions {
+            held.push(
+                tls_through(rig.mixed, "mitm.test", port, &ca)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let opened = resident_mib();
+        let mut after = Vec::new();
+        for _ in 0..requests {
+            for stream in &mut held {
+                assert_eq!(exchange(stream, "mitm.test", port, "/x").await.0, 200);
+            }
+            after.push(resident_mib());
+        }
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        lock(&rig.events.seen).clear();
+        let now = resident_mib();
+        closed.push(now);
+        if let Some(live) = live_heap() {
+            println!("MM-SESSIONS round {round} live heap after closing: {live}");
+        }
+        println!(
+            "MM-SESSIONS round {round}: {sessions} open +{:.1} MiB over the start, after 1 and {requests} requests each +{:.1} / +{:.1}, closed +{:.1}",
+            opened - start,
+            after[0] - start,
+            after[after.len() - 1] - start,
+            now - start,
+        );
+    }
+    println!(
+        "MM-SESSIONS start {start:.1} MiB, closed after each round {:?}",
+        closed
+            .iter()
+            .map(|mib| format!("{:.1}", mib - start))
+            .collect::<Vec<_>>()
     );
     rig.engine.shutdown().await;
 }

@@ -4,9 +4,11 @@
 pub mod addr;
 pub mod backoff;
 pub mod clock;
+pub mod exchange_query;
 pub mod meta;
 pub mod options;
 pub mod sync;
+mod timing;
 
 #[cfg(feature = "io")]
 pub mod conn;
@@ -28,6 +30,10 @@ pub mod outbound;
 mod owned_tcp;
 #[cfg(feature = "io")]
 pub mod packet;
+#[cfg(feature = "io")]
+pub mod query_trail;
+#[cfg(feature = "io")]
+pub mod scripts;
 #[cfg(feature = "io")]
 pub mod stream;
 #[cfg(feature = "io")]
@@ -51,19 +57,21 @@ pub const PRODUCT_NAME: &str = match option_env!("CONCORD_PRODUCT_NAME") {
 pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
 pub use clock::ClockOffset;
 pub use meta::{
-    DnsMode, FlowKey, FlowMeta, InboundInfo, InboundKind, ProcessInfo, RouteState, UdpFlow,
+    DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
+    UdpFlow,
 };
 pub use options::{CoreOptions, FindProcessMode, LogLevel, TunnelMode};
+pub use timing::{ConnStep, ConnTiming};
 
 #[cfg(feature = "io")]
-pub use conn::{ConnMeta, ConnRecord};
+pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
 #[cfg(feature = "io")]
 pub use error::{CoreError, io_error, no_retry};
 #[cfg(feature = "io")]
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralChange, Initiator,
     LogRecord, NullSink, Origin, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp,
-    RouteView, SUPERSEDED, StateChange, TrafficDelta,
+    RouteView, SUPERSEDED, ScriptNotification, StateChange, TrafficDelta,
 };
 #[cfg(feature = "io")]
 pub use flow::{
@@ -75,7 +83,7 @@ pub use outbound::{
     SockOpts, SocketFactory,
 };
 #[cfg(feature = "io")]
-pub use owned_tcp::OwnedTcp;
+pub use owned_tcp::{OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
     Datagram, PacketBuf, PacketSession, RecvBatch, UdpPayload, recv_packet, send_packet,

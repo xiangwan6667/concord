@@ -5,6 +5,7 @@ mod session;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod writer;
 
 use std::io;
 use std::sync::Arc;

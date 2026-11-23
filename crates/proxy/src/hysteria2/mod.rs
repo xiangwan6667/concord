@@ -4,7 +4,7 @@ mod udp;
 mod wire;
 
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -13,9 +13,12 @@ use concord_common::{
     PacketSession, Tasks,
 };
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
+use concord_quic::{
+    BbrProfile, Brutal, Hop, ObfsSpec, QuicStream, SharedConn, SwitchFactory, Transport,
+    bbr_factory, bbr_window, io_error, or_default,
+};
+use quinn::TransportConfig;
 use quinn::congestion::ControllerFactory;
-use quinn::{IdleTimeout, TransportConfig, VarInt};
-use tokio::sync::watch;
 
 use self::realm::Realm;
 use self::stream::Hy2Stream;
@@ -23,25 +26,20 @@ use self::udp::{Hub, Hy2Packets};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::{Egress, info_for};
-use crate::quic::{
-    BbrProfile, Brutal, Hop, ObfsSpec, QuicLink, QuicStream, SharedConn, SwitchFactory,
-    bbr_factory, io_error, node_crypto,
-};
-use crate::session_slot::{SessionSlot, Ticket};
-use crate::util::{lock, parse_bps, parse_ports};
+use crate::quic::{QuicLink, node_crypto};
+use crate::session_slot::{Dial, SessionSlot};
+use crate::util::{parse_bps, parse_ports};
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
 /// sing-box and mihomo; quinn would advertise its receive buffer instead.
 const DATAGRAM_FRAME: u64 = 16_383;
 const DEFAULT_STREAM_WINDOW: u64 = 8 * 1024 * 1024;
 const DEFAULT_CONN_WINDOW: u64 = DEFAULT_STREAM_WINDOW * 5 / 2;
-const MAX_IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const DEFAULT_UDP_MTU: usize = 1200 - 3;
 const MIN_HOP: u64 = 5;
 const DEFAULT_HOP: u64 = 30;
 const AUTH_OK: u16 = 233;
-const DEFAULT_CWND: u32 = 32;
 
 struct Hy2Conn {
     shared: SharedConn<Hub>,
@@ -58,25 +56,6 @@ impl Hy2Conn {
     }
 }
 
-type Offer = Option<Result<Arc<Hy2Conn>, Arc<io::Error>>>;
-
-/// A shared handshake's failure as each waiting caller gets it, with the error it carries
-/// whole, so that one saying the process ran out of descriptors still says so.
-#[derive(Debug)]
-struct SharedFailure(Arc<io::Error>);
-
-impl std::fmt::Display for SharedFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for SharedFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
-    }
-}
-
 struct Hysteria2 {
     me: Weak<Hysteria2>,
     info: OutboundInfo,
@@ -90,7 +69,6 @@ struct Hysteria2 {
     controllers: Arc<SwitchFactory>,
     current: SessionSlot<Hy2Conn>,
     connecting: tokio::sync::Mutex<()>,
-    pending: Mutex<Option<watch::Receiver<Offer>>>,
 }
 
 struct AuthReply {
@@ -190,73 +168,30 @@ impl Hysteria2 {
                     )
                     .await
             }
-            Some(limit) => match self.current.get(Hy2Conn::alive) {
-                (Some(conn), _) => Ok(conn),
-                (None, _) => self.shared_offer(cx, limit).await,
-            },
-        }
-    }
-
-    /// sing-quic's offer with a handshake timeout: the handshake runs on its own under
-    /// that limit and callers share it, so one that gives up stops waiting without
-    /// cancelling a connection later dials can still use.
-    async fn shared_offer(&self, cx: &DialCx<'_>, limit: Duration) -> io::Result<Arc<Hy2Conn>> {
-        let mut offer = {
-            let mut pending = lock(&self.pending);
-            let (held, ticket) = self.current.get(Hy2Conn::alive);
-            if let Some(conn) = held {
-                return Ok(conn);
+            Some(limit) => {
+                self.current
+                    .offer_detached(Hy2Conn::alive, cx.remaining(), |dial| {
+                        self.start_dial(cx.env.clone(), limit, dial);
+                    })
+                    .await
             }
-            pending
-                .get_or_insert_with(|| self.start_offer(cx.env.clone(), limit, ticket))
-                .clone()
-        };
-        let settled = offer.wait_for(Option::is_some);
-        let settled = match cx.remaining() {
-            Some(left) => tokio::time::timeout(left, settled)
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
-            None => settled.await,
-        };
-        match settled
-            .map_err(|_| io::Error::other("hysteria2 handshake was dropped"))?
-            .clone()
-        {
-            Some(Ok(conn)) => Ok(conn),
-            Some(Err(err)) => Err(io::Error::new(err.kind(), SharedFailure(err))),
-            None => Err(io::Error::other("hysteria2 handshake was dropped")),
         }
     }
 
-    /// A reset detaches the offer, so the callers that come after it start their own; the ones
-    /// already waiting get the failure.
-    fn start_offer(&self, env: DialEnv, limit: Duration, ticket: Ticket) -> watch::Receiver<Offer> {
-        let (done, offer) = watch::channel(None);
+    /// sing-quic's offer with a handshake timeout: the handshake runs on its own under that
+    /// limit, so a caller that gives up does not cancel a connection later dials can still use.
+    fn start_dial(&self, env: DialEnv, limit: Duration, dial: Dial<Hy2Conn>) {
         let me = self.me.clone();
-        let mine = offer.clone();
         self.link.tasks.spawn(async move {
             let Some(me) = me.upgrade() else {
                 return;
             };
             let cx = DialCx::new(&env, Initiator::Proxy, None);
-            let result = tokio::time::timeout(limit, me.establish(&cx))
+            let made = tokio::time::timeout(limit, me.establish(&cx))
                 .await
                 .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)));
-            let outcome = result
-                .and_then(|conn| me.current.adopt(ticket, conn, |conn| conn.close()))
-                .map_err(Arc::new);
-            {
-                let mut pending = lock(&me.pending);
-                if pending
-                    .as_ref()
-                    .is_some_and(|held| held.same_channel(&mine))
-                {
-                    *pending = None;
-                }
-            }
-            let _ = done.send(Some(outcome));
+            me.current.settle(dial, made, |conn| conn.close());
         });
-        offer
     }
 }
 
@@ -288,11 +223,10 @@ impl Outbound for Hysteria2 {
             conn.shared.hub.clone(),
             self.udp_mtu,
             conn,
-        )))
+        )?))
     }
 
     fn reset_sessions(&self) {
-        *lock(&self.pending) = None;
         if let Some(conn) = self.current.reset() {
             conn.close();
         }
@@ -325,34 +259,36 @@ fn hop_interval(text: &str) -> Result<(Duration, Duration), BuildError> {
     Ok((Duration::from_secs(start), Duration::from_secs(end)))
 }
 
-fn window(value: u64, fallback: u64) -> VarInt {
-    VarInt::from_u64(if value == 0 { fallback } else { value }).unwrap_or(VarInt::MAX)
+/// quinn holds one receive window where quic-go starts at the initial one and grows it up to the
+/// maximum, never below where it started: the window it ends up with is the larger of the two.
+fn window(initial: u64, max: u64, fallback: u64) -> u64 {
+    or_default(initial, fallback).max(or_default(max, fallback))
 }
 
 fn transport(opts: &Hysteria2Opts, controllers: Arc<SwitchFactory>) -> Arc<TransportConfig> {
-    let mut config = crate::quic::transport_config();
-    let stream_window = window(opts.max_stream_receive_window, DEFAULT_STREAM_WINDOW);
-    let conn_window = window(opts.max_connection_receive_window, DEFAULT_CONN_WINDOW);
-    config
-        .max_idle_timeout(IdleTimeout::try_from(MAX_IDLE).ok())
-        .keep_alive_interval(Some(KEEP_ALIVE))
-        .stream_receive_window(stream_window)
-        .receive_window(conn_window)
-        .send_window(conn_window.into_inner().saturating_mul(2))
-        .datagram_receive_buffer_size(Some(crate::quic::datagram_buffer(DATAGRAM_FRAME)))
-        .congestion_controller_factory(controllers);
-    Arc::new(config)
+    Transport {
+        stream_window: window(
+            opts.initial_stream_receive_window,
+            opts.max_stream_receive_window,
+            DEFAULT_STREAM_WINDOW,
+        ),
+        conn_window: window(
+            opts.initial_connection_receive_window,
+            opts.max_connection_receive_window,
+            DEFAULT_CONN_WINDOW,
+        ),
+        peer_bounded_send: true,
+        keep_alive: Some(KEEP_ALIVE),
+        datagram_frame: DATAGRAM_FRAME,
+        streams: None,
+        mtu_discovery: true,
+        congestion: Some(controllers),
+    }
+    .build()
 }
 
 fn initial_controller(opts: &Hysteria2Opts) -> Arc<dyn ControllerFactory + Send + Sync> {
-    bbr_factory(
-        BbrProfile::parse(&opts.bbr_profile),
-        u64::from(if opts.cwnd == 0 {
-            DEFAULT_CWND
-        } else {
-            opts.cwnd
-        }) * crate::quic::INITIAL_PACKET_SIZE,
-    )
+    bbr_factory(BbrProfile::parse(&opts.bbr_profile), bbr_window(opts.cwnd))
 }
 
 fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
@@ -372,7 +308,8 @@ fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
         },
         other => return Err(BuildError::invalid(format!("unknown obfs type: {other}"))),
     };
-    spec.check().map_err(BuildError::invalid)?;
+    spec.check()
+        .map_err(|err| BuildError::invalid(err.to_string()))?;
     Ok(spec)
 }
 
@@ -451,7 +388,6 @@ fn build_hy2(
         controllers,
         current: SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
-        pending: Mutex::new(None),
     }))
 }
 
@@ -539,12 +475,12 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Other, Some(soon));
         let err = built.offer(&cx).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(lock(&built.pending).is_some());
+        assert!(built.current.dialing_detached());
 
         let cx = DialCx::new(&env, Initiator::Other, None);
         let err = built.offer(&cx).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(lock(&built.pending).is_none());
+        assert!(!built.current.dialing_detached());
     }
 
     /// A server that lets every client in and counts the connections it accepts.
@@ -619,7 +555,7 @@ mod tests {
         assert_eq!(err.to_string(), "UDP disabled by server");
 
         let conn = built.offer(&cx).await.unwrap();
-        let (session, mut packets) = conn.shared.hub.register();
+        let (session, mut packets) = conn.shared.hub.register().unwrap();
         let limit = Duration::from_secs(2);
         let peer = tokio::time::timeout(limit, peers.recv())
             .await

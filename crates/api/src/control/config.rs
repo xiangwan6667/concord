@@ -32,6 +32,7 @@ fn core_options(options: Options) -> CoreOptions {
         skip_cert_verify: options.skip_cert_verify,
         delay_test_timeout: options.delay_test_timeout,
         mitm_capture: options.mitm_capture,
+        mitm_trusted_ca: options.mitm_trusted_ca,
     }
 }
 
@@ -124,6 +125,10 @@ impl Control {
     ) -> Result<ConfigApplyResult, ApiError> {
         self.require_initialized()?;
         let _answering = self.engine.hold_first_loads();
+        let host = params.host.unwrap_or_default();
+        if let Some(line) = &host.host_credential {
+            self.engine.set_host_credential(line);
+        }
         let base = match (params.profile, params.overlay) {
             (Some(profile), overlay) => Some((
                 profile.path,
@@ -153,7 +158,7 @@ impl Control {
         if let Some(level) = self.engine.log_level().await {
             self.bus.gate().set_level(level);
         }
-        match applied {
+        let applied = match applied {
             Ok(()) => {
                 self.configured.store(true, Ordering::SeqCst);
                 self.clear_failure();
@@ -178,7 +183,9 @@ impl Control {
                 }
                 Err(error)
             }
-        }
+        };
+        self.adopt_host_controller(host);
+        applied
     }
 
     pub async fn config_patch_as(
@@ -211,6 +218,7 @@ impl Control {
             tcp_concurrent: params.tcp_concurrent,
             unified_delay: params.unified_delay,
             authentication: params.authentication,
+            host_credential: params.host_credential,
             geo_auto_update: params.geo_auto_update,
             geo_update_interval: params.geo_update_interval,
             geox_url: params.geox_url,
@@ -236,24 +244,43 @@ impl Control {
         &self,
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
-        let (address, secret) = (params.external_controller.clone(), params.secret.clone());
-        let cors = params.external_controller_cors.clone();
+        let host = HostSettings {
+            external_controller: params.external_controller.clone(),
+            secret: params.secret.clone(),
+            external_controller_cors: params.external_controller_cors.clone(),
+            ..HostSettings::default()
+        };
         let patched = self.config_patch_as(Origin::Host, params).await?;
-        if self.host_owned() && (address.is_some() || secret.is_some() || cors.is_some()) {
-            let mut next = self.controller.borrow().clone();
-            if let Some(address) = address {
-                next.address = address;
-            }
-            if let Some(secret) = secret {
-                next.secret = secret;
-            }
-            if let Some(cors) = cors {
-                next.cors =
-                    ControllerCors::or_defaults(cors.allow_origins, cors.allow_private_network);
-            }
-            self.set_external_controller(next);
-        }
+        self.adopt_host_controller(host);
         Ok(patched)
+    }
+
+    fn adopt_host_controller(&self, host: HostSettings) {
+        let HostSettings {
+            external_controller,
+            secret,
+            external_controller_cors,
+            ..
+        } = host;
+        if !self.host_owned()
+            || !self.configured.load(Ordering::SeqCst)
+            || (external_controller.is_none()
+                && secret.is_none()
+                && external_controller_cors.is_none())
+        {
+            return;
+        }
+        let mut next = self.controller.borrow().clone();
+        if let Some(address) = external_controller {
+            next.address = address;
+        }
+        if let Some(secret) = secret {
+            next.secret = secret;
+        }
+        if let Some(cors) = external_controller_cors {
+            next.cors = ControllerCors::or_defaults(cors.allow_origins, cors.allow_private_network);
+        }
+        self.set_external_controller(next);
     }
 
     pub(super) async fn config_general(&self, _params: Empty) -> Result<GeneralState, ApiError> {

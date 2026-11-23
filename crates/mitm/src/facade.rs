@@ -2,20 +2,22 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use concord_common::BoxStream;
+use concord_common::exchange_query::ExchangeQuery;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
+use concord_common::{BoxStream, EventSink, Tasks};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
-use tokio::runtime::Handle;
 
 use crate::ca::{Authority, CaError, CertificateInfo};
-use crate::capture::{Body, CaptureStore, Exchange, ExchangeList};
+use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
 use concord_config::mitm::MitmDef;
+use concord_config::mitm::module::ModuleInput;
 
-use crate::config::{Config, ParseEnv, RawConfig, Validation, check};
+use crate::config::{Config, ParseEnv, RawConfig, Validation, check, normalize_fingerprint};
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
 use crate::limits::Pressure;
+use crate::module_view::{ModuleView, view_module};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
 use crate::task::{ScriptOutput, ScriptRunError};
 
@@ -25,6 +27,10 @@ pub struct MitmEnv {
     pub dialer: Arc<dyn UpstreamDialer>,
     pub clock: Arc<dyn LocalClock>,
     pub runtime: Option<Arc<dyn ScriptRuntime>>,
+    /// Where scripts' notifications go.
+    pub events: Arc<dyn EventSink>,
+    /// Where the engines of the sections applied before the next `apply_section` run.
+    pub tasks: Tasks,
 }
 
 #[derive(Default)]
@@ -36,7 +42,7 @@ pub struct Mitm {
     #[cfg(feature = "script")]
     quickjs: Option<Arc<crate::quickjs::QuickJs>>,
     shared: Arc<Shared>,
-    handle: Handle,
+    tasks: Mutex<Tasks>,
     state: Mutex<State>,
     current: Arc<ArcSwapOption<MitmEngine>>,
 }
@@ -90,12 +96,14 @@ impl Mitm {
             dialer: env.dialer,
             scripts: Arc::new(ScriptHost::new(runtime)),
             clock: env.clock,
+            events: env.events,
+            trusted_ca: ArcSwapOption::empty(),
         });
         Mitm {
             #[cfg(feature = "script")]
             quickjs,
             shared,
-            handle: Handle::current(),
+            tasks: Mutex::new(env.tasks),
             state: Mutex::default(),
             current: Arc::new(ArcSwapOption::empty()),
         }
@@ -107,12 +115,15 @@ impl Mitm {
         })
     }
 
-    pub fn authority(&self) -> &Arc<Authority> {
-        &self.shared.authority
+    /// Runs the `rule` and `dns` scripts of whichever section is in force.
+    pub fn script_hooks(&self) -> Arc<dyn concord_common::scripts::ScriptHooks> {
+        Arc::new(crate::hooks::Hooks {
+            current: self.current.clone(),
+        })
     }
 
-    pub fn scripts(&self) -> &Arc<ScriptHost> {
-        &self.shared.scripts
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.shared.authority
     }
 
     fn parse_env(&self) -> ParseEnv {
@@ -142,6 +153,10 @@ impl Mitm {
         check(raw, &self.parse_env())
     }
 
+    pub fn read_module(&self, text: &str, input: &ModuleInput<'_>) -> ModuleView {
+        view_module(text, input, &self.parse_env())
+    }
+
     /// Replaces the section, keeping the engine, its schedule and the tasks
     /// under way while the section stays the same. Returns the lines that could
     /// not be read.
@@ -150,8 +165,10 @@ impl Mitm {
     }
 
     /// As [Mitm::apply] for a profile's section, whose lines that cannot be read its load
-    /// reported: returns the lines that read but cannot be put in force.
-    pub fn apply_section(&self, def: Option<MitmDef>) -> Vec<String> {
+    /// reported: returns the lines that read but cannot be put in force. A new engine runs on
+    /// `tasks`, as do those [Mitm::apply] starts after it.
+    pub fn apply_section(&self, def: Option<MitmDef>, tasks: Tasks) -> Vec<String> {
+        *concord_common::sync::lock(&self.tasks) = tasks;
         self.apply_def(def, false)
     }
 
@@ -163,6 +180,7 @@ impl Mitm {
             self.shared.captures.clear();
             if let Some(previous) = previous {
                 previous.stop();
+                previous.wind_down();
             }
             return Vec::new();
         };
@@ -179,11 +197,12 @@ impl Mitm {
         let engine = Arc::new(MitmEngine::new(
             config,
             self.shared.clone(),
-            self.handle.clone(),
+            concord_common::sync::lock(&self.tasks).clone(),
         ));
         self.current.store(Some(engine.clone()));
         if let Some(previous) = &previous {
             previous.stop();
+            previous.wind_down();
         }
         if state.running {
             engine.start();
@@ -238,6 +257,13 @@ impl Mitm {
         self.shared.captures.set_capture(on);
     }
 
+    /// What the `mitmTrustedCa` option of the API describes; `None` leaves the config's pin alone.
+    pub fn set_trusted_ca(&self, fingerprint: Option<String>) {
+        self.shared
+            .trusted_ca
+            .store(fingerprint.map(|text| Arc::new(normalize_fingerprint(&text))));
+    }
+
     pub fn exchanges(&self, connection: &str) -> ExchangeList {
         self.shared.captures.exchanges(connection)
     }
@@ -249,6 +275,10 @@ impl Mitm {
         } else {
             0
         }
+    }
+
+    pub fn query(&self, query: &ExchangeQuery) -> QueryAnswer {
+        self.shared.captures.query(query)
     }
 
     pub fn exchange(&self, id: i64) -> Option<Exchange> {
@@ -270,10 +300,6 @@ impl Mitm {
         if let Some(quickjs) = &self.quickjs {
             quickjs.flush();
         }
-    }
-
-    pub fn pressure_level(&self) -> u8 {
-        self.shared.pressure.level()
     }
 
     #[cfg(test)]

@@ -9,7 +9,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::sync::lock;
 use concord_common::{
     Change, ClockOffset, CoreEvent, CoreOptions, EventSink, Origin, RouteStamp, RouteView,
-    StateChange,
+    StateChange, Tasks,
 };
 use concord_config::Profile;
 use concord_config::general::ControllerCors;
@@ -23,32 +23,34 @@ use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{Prefix, TunRunner};
 use concord_tunnel::{ConnTable, LiveOptions, Tunnel, TunnelStatus};
-use serde_json::{Value, json};
-use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
-use crate::apply::{self, Applied, Options, Shared, TrustCache, TunnelUpstream};
+use crate::apply::{self, Applied, Options, Shared, TunnelUpstream};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::fake_ip_store;
 use crate::faults::Faults;
 use crate::ntp::{self, NtpSettings};
-use crate::ops::{self, RuleSetSource};
-use crate::probe::{Prober, RouteHit};
+use crate::ops;
+use crate::probe::{OutboundIpResult, Prober, RouteHit, ServiceItem};
 use crate::probe_env::TunnelProbes;
 use crate::proxy_tasks::ProxyTasks;
-use crate::resources::{self, GeoUpdater, TunnelFetcher};
+use crate::resources::{GeoUpdater, Identity, TunnelFetcher};
 use crate::route::RouteCounters;
+use crate::trust::TrustCache;
 use crate::views::*;
 
 mod connections;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg_attr(not(feature = "mitm"), path = "engine/mitm_disabled.rs")]
 mod mitm;
 mod providers;
 mod proxies;
 mod reconcile;
+mod resource_ops;
 #[cfg(test)]
 mod tests;
 mod tun;
@@ -56,8 +58,11 @@ mod update;
 mod views;
 
 pub use mitm::MitmService;
+#[cfg(feature = "mitm")]
+pub use mitm::{
+    ConnectionExchanges, FailureReason, FetchFailure, ModuleStatus, ResourceState, ResourceStatus,
+};
 pub use providers::Providers;
-use providers::request_failure;
 
 pub struct EngineConfig {
     pub sink: Arc<dyn EventSink>,
@@ -93,6 +98,8 @@ pub struct UpdateRequest {
     pub tcp_concurrent: Option<bool>,
     pub unified_delay: Option<bool>,
     pub authentication: Option<Vec<String>>,
+    /// `user:pass`; empty clears it.
+    pub host_credential: Option<String>,
     pub geo_auto_update: Option<bool>,
     pub geo_update_interval: Option<i64>,
     pub geox_url: BTreeMap<String, String>,
@@ -105,7 +112,6 @@ pub struct Engine {
     running: AtomicBool,
     sdk_version: AtomicI32,
     route: Arc<RouteCounters>,
-    android: bool,
     shared: Shared,
     table: Arc<ConnTable>,
     listeners: Listeners,
@@ -120,7 +126,8 @@ pub struct Engine {
     system_dns: StdMutex<Option<Vec<SocketAddr>>>,
     dns_update_seq: AtomicU64,
     mitm: MitmService,
-    handle: Handle,
+    /// The engine's own tasks on its tracker, which only the end of the work they do stops.
+    own: Tasks,
     prober: Prober,
     /// Every background task the engine starts; shutdown ends them and waits, so nothing
     /// outlives the engine.
@@ -131,6 +138,9 @@ pub struct Engine {
     /// Whether the profile's `external-controller` and `secret` count, as they do
     /// when the core runs on its own; a host sets them through `config.patch`.
     profile_controller: AtomicBool,
+    /// The credential the host's own requests carry through the proxy listeners. A host
+    /// sets it through `config.patch` and an apply keeps it, as with the controller.
+    host_credential: StdMutex<Option<(String, String)>>,
     /// Released once the apply in progress has answered; until then each
     /// provider's first load keeps its outcome to itself. Released when no
     /// apply holds it.
@@ -150,24 +160,29 @@ impl Engine {
         let loopback_guard = LoopbackGuard::new(!config.android);
         let loopback = (!config.android).then(|| loopback_guard.clone());
         let sockets = Arc::new(Sockets::new(config.platform.clone()));
-        let table = ConnTable::new(events.clone());
-        let tunnel = Tunnel::new(table.clone(), loopback_guard);
+        let tasks = TaskTracker::new();
+        let own = Tasks::current(tasks.clone(), CancellationToken::new());
+        let table = ConnTable::new(events.clone(), own.clone());
+        let tunnel = Tunnel::new(table.clone(), loopback_guard, own.clone());
         let options = Arc::new(ArcSwap::from_pointee(CoreOptions::default()));
         let fetcher = Arc::new(TunnelFetcher {
             tunnel: tunnel.clone(),
-            trust: ArcSwap::new(TrustStore::from_parts(Vec::new(), &[], Vec::new())),
             options: options.clone(),
-            user_agent: ArcSwap::from_pointee("clash.meta".to_string()),
+            identity: ArcSwap::from_pointee(Identity {
+                user_agent: "clash.meta".to_string(),
+                trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
+            }),
         });
         let geo_store = Arc::new(GeoStore::new(".").with_opener(mmap::open_read_only));
+        let proxy_tasks = Arc::new(ProxyTasks::new(own.clone()));
         let prober = Prober::new(Arc::new(TunnelProbes {
             tunnel: tunnel.clone(),
+            tasks: proxy_tasks.clone(),
             route: route.clone(),
             fetcher: fetcher.clone(),
         }));
         let clock = Arc::new(ClockOffset::default());
-        let tasks = TaskTracker::new();
-        let handle = Handle::current();
+        let mitm = MitmService::new(table.clone(), fetcher.clone(), events.clone());
         let shared = Shared {
             platform: config.platform,
             sockets,
@@ -189,7 +204,8 @@ impl Engine {
             rule_providers: ArcSwapOption::empty(),
             fake_ip_store: Arc::default(),
             android: config.android,
-            proxy_tasks: ProxyTasks::new(tasks.clone(), handle.clone()),
+            proxy_tasks,
+            scripts: Arc::default(),
         };
         Arc::new(Engine {
             home: ArcSwapOption::empty(),
@@ -197,7 +213,6 @@ impl Engine {
             running: AtomicBool::new(false),
             sdk_version: AtomicI32::new(0),
             route,
-            android: config.android,
             shared,
             table: table.clone(),
             listeners: Listeners::native(),
@@ -209,12 +224,13 @@ impl Engine {
             warnings: ArcSwap::from_pointee(Vec::new()),
             system_dns: StdMutex::new(None),
             dns_update_seq: AtomicU64::new(0),
-            mitm: MitmService::new(table.clone()),
-            handle,
+            mitm,
+            own,
             prober,
             tasks,
             intent: Arc::new(AsyncMutex::new(0)),
             profile_controller: AtomicBool::new(false),
+            host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
         })
     }
@@ -224,7 +240,7 @@ impl Engine {
     }
 
     pub fn is_android(&self) -> bool {
-        self.android
+        self.shared.android
     }
 
     fn runtime(&self) -> Option<Arc<concord_tunnel::Runtime>> {
@@ -259,8 +275,15 @@ impl Engine {
         if same_home && self.mitm.is_started() {
             return;
         }
-        self.mitm
-            .start(home, &self.shared.tunnel, self.is_running());
+        self.mitm.start(
+            home,
+            &self.shared.tunnel,
+            self.is_running(),
+            self.shared.proxy_tasks.tasks(),
+        );
+        if let Some(hooks) = self.mitm.script_hooks() {
+            self.shared.scripts.set(hooks);
+        }
     }
 
     pub fn mitm(&self) -> &MitmService {
@@ -298,6 +321,8 @@ impl Engine {
         current.skip_cert_verify = options.skip_cert_verify;
         current.mitm_capture = options.mitm_capture;
         self.mitm.set_capture(options.mitm_capture);
+        current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
+        self.mitm.set_trusted_ca(options.mitm_trusted_ca.clone());
         self.shared.options.current.store(Arc::new(current));
     }
 
@@ -315,6 +340,7 @@ impl Engine {
         )
         .await
         .map_err(|err| Failure::core(err.to_string()))?;
+        built.globals.put_in_force(&self.shared);
         self.shared.tunnel.install(built.runtime);
         self.shared.tunnel.set_status(TunnelStatus::Inner);
         Ok(())
@@ -352,7 +378,9 @@ impl Engine {
             deferred_geo,
             mut warnings,
             mitm,
+            modules,
             trust,
+            globals,
         } = built;
         if !self.profile_controller.load(Ordering::Relaxed) {
             host_owns_controller(&mut applied.general, &mut warnings);
@@ -361,6 +389,7 @@ impl Engine {
         if let Some(old) = state.take() {
             old.stop.cancel();
         }
+        globals.put_in_force(&self.shared);
         self.warnings.store(Arc::new(warnings));
         self.shared.tunnel.set_live(LiveOptions {
             mode: applied.general.mode,
@@ -378,31 +407,27 @@ impl Engine {
             self.publish_change(&mut seq, origin, Change::Applied);
         }
         self.shared.tunnel.set_status(TunnelStatus::Running);
-        self.mitm.apply(&mitm, trust);
+        self.mitm
+            .apply(&mitm, modules, trust, self.shared.proxy_tasks.tasks());
         if applied.store_fake_ip {
             fake_ip_store::start(
                 self.shared.fake_ip_store.clone(),
-                &self.tasks,
-                &self.handle,
+                &self.own,
                 home.clone(),
-                resolver.clone(),
+                resolver,
                 applied.stop.clone(),
             );
         }
-        self.sync_dns_server(&applied.dns_listen, applied.dns_listen_mark, resolver)
-            .await;
+        self.sync_dns_server(&applied).await;
         self.start_ntp(&applied, &outbounds);
         let answered = lock(&self.answered).clone();
         outbounds.start_background(applied.stop.clone(), answered.clone());
-        self.tasks.spawn_on(
-            report_revoked(
-                selections,
-                self.intent.clone(),
-                self.shared.events.clone(),
-                applied.stop.clone(),
-            ),
-            &self.handle,
-        );
+        self.own.spawn_to_end(report_revoked(
+            selections,
+            self.intent.clone(),
+            self.shared.events.clone(),
+            applied.stop.clone(),
+        ));
         self.shared.geo.fetch_deferred(
             &deferred_geo,
             self.shared.fetcher.clone(),
@@ -422,10 +447,10 @@ impl Engine {
         );
         *state = Some(applied);
         drop(state);
-        self.handle
+        self.own
             .spawn_blocking(concord_platform::release_free_memory);
         match rejected {
-            Some(message) => Err(Failure::new("config_rejected", message)),
+            Some(message) => Err(Failure::ConfigRejected(message)),
             None => Ok(()),
         }
     }
@@ -463,15 +488,14 @@ impl Engine {
             return;
         }
         let mut write_to_system = ntp.write_to_system;
-        if write_to_system && self.android {
+        if write_to_system && self.shared.android {
             tracing::warn!(
                 "ntp write-to-system ignored: Android does not let apps set the system time"
             );
             write_to_system = false;
         }
         ntp::start(
-            &self.tasks,
-            &self.handle,
+            &self.own,
             NtpSettings {
                 server: ntp.server.clone(),
                 port: ntp.port,
@@ -483,6 +507,11 @@ impl Engine {
             self.shared.clock.clone(),
             applied.stop.clone(),
         );
+    }
+
+    /// Where work the host starts for the engine runs, such as a delay run; shutdown stops it.
+    pub fn tasks(&self) -> Tasks {
+        self.shared.proxy_tasks.tasks()
     }
 
     pub fn is_running(&self) -> bool {
@@ -517,7 +546,7 @@ impl Engine {
                 runtime.dns.set_system_servers(servers);
             }
         };
-        self.tasks.spawn_on(update, &self.handle);
+        self.own.spawn_to_end(update);
     }
 
     fn publish_change(&self, seq: &mut u64, origin: Origin, change: Change) {
@@ -550,8 +579,8 @@ impl Engine {
             .query(name, qtype)
             .await
             .map_err(|err| match err {
-                QueryError::Exchange(err) => Failure::core(err.to_string()),
-                other => Failure::new("invalid_query", other.to_string()),
+                QueryError::Exchange(err) => Failure::Io(err),
+                other => Failure::InvalidQuery(other),
             })
     }
 
@@ -570,56 +599,6 @@ impl Engine {
         Providers { engine: self }
     }
 
-    pub async fn compile_rule_set(&self, name: &str, url: &str) -> Result<RuleSetInfo, Failure> {
-        let home = self.home().ok_or_else(|| Failure::core(NOT_INITIALIZED))?;
-        let valid = !name.is_empty()
-            && !name.starts_with('.')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-        if !valid {
-            return Err(Failure::new("invalid_arguments", "invalid rule set name"));
-        }
-        let source = home.join("providers").join("rules").join(name);
-        let downloaded = !url.is_empty();
-        let from = if downloaded {
-            RuleSetSource::Downloaded(
-                resources::download(&*self.shared.fetcher, resources::rule_set_request(url))
-                    .await
-                    .map_err(|err| request_failure(&err, json!({})))?,
-            )
-        } else {
-            RuleSetSource::Local(source.clone())
-        };
-        let (bytes, compiled) = ops::compile_rule_set(from).await?;
-        if downloaded {
-            home.write_atomic(&source, &bytes)?;
-        }
-        if let Some(mrs) = &compiled.mrs {
-            let mut target = source.clone().into_os_string();
-            target.push(".mrs");
-            home.write_atomic(std::path::PathBuf::from(target), mrs)?;
-        }
-        Ok(RuleSetInfo {
-            behavior: compiled.info.behavior.name(),
-            format: compiled.info.format.name(),
-        })
-    }
-
-    pub fn geo_update(self: &Arc<Self>, kind: &str) -> Result<(), Failure> {
-        let file = resources::geo_file_of(kind)
-            .ok_or_else(|| Failure::core(format!("unknown geo resource: {kind}")))?;
-        let claim = self
-            .shared
-            .geo
-            .claim(file)
-            .ok_or_else(|| Failure::core(format!("geo update already in progress: {kind}")))?;
-        self.shared
-            .geo
-            .spawn_update(claim, self.shared.fetcher.clone(), &self.tasks);
-        Ok(())
-    }
-
     pub fn reset_resolver_connections(&self) {
         if let Some(runtime) = self.runtime() {
             runtime.dns.reset_connections();
@@ -636,6 +615,9 @@ impl Engine {
         self.shared.platform.network_changed();
         self.clear_dns_cache();
         self.mitm.network_changed();
+        if let Some(outbounds) = self.outbounds() {
+            outbounds.network_changed();
+        }
     }
 
     /// `handleResetNetwork`: connections over a network the device has left would
@@ -657,11 +639,21 @@ impl Engine {
         self.prober.check_routes(&routes).await
     }
 
-    pub async fn probe_outbound_ip(&self, proxy: String, urls: Vec<String>, timeout: i64) -> Value {
+    pub async fn probe_outbound_ip(
+        &self,
+        proxy: String,
+        urls: Vec<String>,
+        timeout: i64,
+    ) -> OutboundIpResult {
         self.prober.outbound_ip(&proxy, &urls, timeout).await
     }
 
-    pub async fn probe_services(&self, proxy: String, names: Vec<String>, timeout: i64) -> Value {
+    pub async fn probe_services(
+        &self,
+        proxy: String,
+        names: Vec<String>,
+        timeout: i64,
+    ) -> Vec<ServiceItem> {
         self.prober.services(&proxy, &names, timeout).await
     }
 

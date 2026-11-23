@@ -23,6 +23,9 @@ sends, receives and echoes.
   latency windows last 3 s after 0.7 s of warm-up.
 - CPU per GB, per transaction and per connection is the core's own CPU time, each core at its own top speed. Server
   CPU is the mihomo server's, the same binary in both arms, so it shows what the client's framing costs the server.
+- No workload here is rate-capped. Under a cap a VM charges each process several times more CPU per byte for the
+  vCPUs that sleep between bursts, which can make either arm look the more expensive one, so capped readings are taken
+  with and without a loop that keeps the CPUs awake, and none appear on this page.
 - Linux: the figure is the ratio of the medians over rounds, with a 95% bootstrap interval. It counts as a lead or a
   deficit only when the interval excludes no change and a Mann-Whitney test gives p < 0.05; otherwise it is a tie.
 - macOS: there is no CPU pinning, so all four processes share the VM's CPUs and whole rounds move together. The ratio
@@ -71,7 +74,8 @@ Higher is better for rates, lower for CPU, latency and memory. "tie" means no si
 The last column is the resolution for `direct` and for the proxied cases (measured on `ss-aes128`). "not judged"
 marks a metric whose run of Concord against itself varied too much between rounds to decide anything (12% for
 `direct` new connections, 31% for download server CPU). The server spent more CPU per GB on Concord's `ss-aes128` and
-`trojan-tls` downloads, but within that variation. Peak memory is the ratio of the medians.
+`trojan-tls` downloads, but within that variation, and a later run of the same builds on 8 vCPUs did not repeat it
+(-15% and +4%). Peak memory is the ratio of the medians.
 
 | Metric | `direct` | `ss-aes128` | `trojan-tls` | `vmess-grpc-tls` | `hysteria2` | Resolution |
 |---|---|---|---|---|---|---|
@@ -93,12 +97,68 @@ marks a metric whose run of Concord against itself varied too much between round
 | UDP, round-trip p99 | -19.4% | -25.4% | -21.5% | | -32.8% | 19.4% / 15.7% |
 | Peak memory during download | -72.8% | -70.4% | -69.6% | -55.8% | -66.4% | |
 
+## Android
+
+Concord inside the FlClash Android app, against the same app on its Go core (a mihomo fork), on a Xiaomi Mi 11
+(Snapdragon 888, Android 14), with a later pre-release build of Concord. Each app carries the load through its own VPN
+(`VpnService`) with no proxy (`direct`) and its default TUN settings. The bench attaches to the running app
+(`concord-bench run --attach … --via tun`) and sends as another app's uid; the origin is another machine reached over
+a Wi-Fi hotspot of about 230 Mbit/s.
+
+So every rate is bound by the link: the comparison is CPU per byte, latency and memory; the throughput ceiling is
+measured in the emulator below. Each app ran eight rounds of 5 s, in four sessions that alternate the order, on charge with the
+screen off and no thermal throttling. CPU is the app process's own CPU time. Figures are the ratio of the medians with
+a 95% bootstrap interval, judged as on Linux. "Four flows" is four parallel downloads.
+
+| Metric | Concord against the Go core |
+|---|---|
+| Download, CPU per GB | -37.1% |
+| Upload, CPU per GB | -59.2% |
+| Four flows, CPU per GB | -39.7% (fairness 1.000 in both) |
+| UDP, CPU per GB | -48.6% |
+| UDP, round-trip p99 | -11.6% |
+| Request/response, CPU per transaction | -37.4% |
+| Request/response, p50 latency | -3.7% |
+| Request/response, p99 latency | tie (-6.0%) |
+| UDP request/response, round-trip p50 | -3.9% |
+| UDP request/response, round-trip p99 | tie (-6.8%) |
+| Rates | link-bound: TCP ties, UDP +3.8%, transactions/s +3.6% |
+| Memory 30 s after a cold start (PSS) | 30.0 against 66.4 MiB (-55%) |
+
+For the cold start both apps were force-stopped and started by their start action with no UI, so neither had the
+Flutter engine loaded; PSS is read from `smaps_rollup`, in two passes of opposite order.
+
+**A link that loads the core.** The Android emulator (arm64, API 34, 4 vCPUs, 4 GiB, on an Apple M4 Pro) runs the
+origin and a SOCKS5 relay (the sing-box command-line client) inside itself, so no traffic leaves it and the apps,
+not a link, set the rate. Concord's FlClash app is compared with SFA, the sing-box app, on its default TUN stack
+(sing-tun's Go stack). Each app sends the bench's load to the relay through its own VPN at the same MTU, one flow per
+workload and four for "four flows". Each app ran five rounds of 10 s, each in a fresh process with the order rotating,
+in one emulator session per MTU. CPU is the app process's own CPU time; figures are judged as on Linux.
+
+| Metric | MTU 1500 | MTU 9000 |
+|---|---|---|
+| Download, Gbit/s | +18.6% | tie (-2.8%) |
+| Download, CPU per GB | -18.6% | tie (+2.2%) |
+| Upload, Gbit/s | +17.8% | tie (-12.7%) |
+| Upload, CPU per GB | -13.2% | tie (-15.8%) |
+| Four flows, Gbit/s | +30.5% | tie (+0.7%) |
+| Four flows, CPU per GB | -25.4% | tie (-2.4%) |
+| Peak memory | -40% to -45% | -43% to -46% |
+
+Fairness among the four flows is 1.000 in both apps. In this setup the TUN queue drops about one packet per MB of upload,
+so upload exercises out-of-order reassembly; before reassembly stopped copying a whole out-of-order range for
+each segment, Concord's upload at MTU 1500 was 17% below SFA's at 29% more CPU per GB.
+
 ## Not Covered Yet
 
 - Windows.
 - TUN, which is being worked on; these results are through the SOCKS5 port only.
-- The other protocols and workloads (several flows at once, idle connections, large profiles), Android, and links
-  with added delay or loss.
+- The other protocols and workloads (several flows at once, idle connections, large profiles), and links with added
+  delay or loss.
+- On Android: proxy protocols and new connections, and a link that loads the core on a phone rather than in the
+  emulator.
+- MITM, which mihomo does not have: the bench's MITM cases compare Concord's own tiers (off, passed through,
+  decrypted, with rules, scripts or modules) with one another, and no Go reference runs them.
 
 ## Reproducing
 

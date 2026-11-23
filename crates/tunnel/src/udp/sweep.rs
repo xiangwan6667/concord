@@ -1,17 +1,19 @@
 use super::*;
 
+const TICK: Duration = Duration::from_secs(1);
+
 pub(super) fn start_scanner(inner: &Arc<Inner>) {
     if inner.nat.scanning.swap(true, Ordering::AcqRel) {
         return;
     }
-    inner.handle.spawn(scan(inner.clone()));
+    inner.tasks.spawn_to_end(scan(inner.clone()));
 }
 
 /// Coarse on purpose: nothing per packet beyond storing a counter, and no task at
 /// all while there is no UDP traffic.
 pub(super) async fn scan(inner: Arc<Inner>) {
     let nat = &inner.nat;
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(TICK);
     loop {
         tick.tick().await;
         let now = nat.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -29,6 +31,7 @@ pub(super) async fn scan(inner: Arc<Inner>) {
             if let Some(session) = slot.value().get()
                 && idle(session.last_active.load(Ordering::Relaxed))
             {
+                session.end(ConnEnd::new(EndReason::Timeout));
                 session.close();
             }
         }

@@ -29,6 +29,10 @@ pub enum ScriptKind {
     Cron,
     Event,
     Generic,
+    /// Surge's `type=rule`, run by a `SCRIPT` rule.
+    Rule,
+    /// Surge's `type=dns`, run for the domains a `hosts` entry names it for.
+    Dns,
 }
 
 impl ScriptKind {
@@ -39,6 +43,8 @@ impl ScriptKind {
             ScriptKind::Cron => "cron",
             ScriptKind::Event => "event",
             ScriptKind::Generic => "generic",
+            ScriptKind::Rule => "rule",
+            ScriptKind::Dns => "dns",
         }
     }
 
@@ -61,6 +67,9 @@ pub struct ScriptDef {
     pub conditions: HeadConditionsDef,
     pub requires_body: bool,
     pub binary_body: bool,
+    /// Surge's `full-header-mode`: headers go to the script as `{field, value}` entries.
+    pub full_header: bool,
+    /// Bytes, -1 for as much as the engine allows, 0 when the line does not say.
     pub max_size: i64,
     pub cronexp: String,
     pub event: String,
@@ -81,6 +90,8 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
         "cron" => ScriptKind::Cron,
         "event" => ScriptKind::Event,
         "generic" => ScriptKind::Generic,
+        "rule" => ScriptKind::Rule,
+        "dns" => ScriptKind::Dns,
         other if SCRIPT_TYPES.contains(&other) => {
             return Err(LineError::unsupported(format!(
                 "{other} scripts are not supported"
@@ -108,6 +119,7 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
         conditions: HeadConditionsDef::default(),
         requires_body: false,
         binary_body: false,
+        full_header: false,
         max_size: 0,
         cronexp: String::new(),
         event: String::new(),
@@ -136,7 +148,7 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
                 }
             }
         }
-        ScriptKind::Generic => {}
+        ScriptKind::Generic | ScriptKind::Rule | ScriptKind::Dns => {}
     }
     if let Some(text) = params.get("timeout") {
         let seconds = text
@@ -169,18 +181,14 @@ impl ScriptDef {
         }
         self.requires_body = script_bool(params, "requires-body")?;
         self.binary_body = script_bool(params, "binary-body-mode")?;
-        if script_bool(params, "full-header-mode").unwrap_or(true) {
-            return Err(LineError::unsupported("full-header-mode is not supported"));
-        }
+        self.full_header = script_bool(params, "full-header-mode")?;
         if let Some(text) = params.get("max-size") {
             let size = text
                 .parse::<i64>()
                 .ok()
                 .filter(|size| *size >= -1)
                 .ok_or_else(|| LineError::invalid(format!("invalid max-size {}", quote(text))))?;
-            if size > 0 {
-                self.max_size = size;
-            }
+            self.max_size = size;
         }
         check_pattern(&pattern)?;
         self.pattern = Some(pattern);
@@ -190,7 +198,7 @@ impl ScriptDef {
 
 /// A line with a type parameter is Surge's form, so that a name may start with
 /// a type; any other is Loon's legacy one.
-fn split_script_line(line: &str) -> Result<(String, String, Params), LineError> {
+pub(crate) fn split_script_line(line: &str) -> Result<(String, String, Params), LineError> {
     let (name, rest) = match line.split_once('=') {
         Some((name, rest)) => (Some(name), Some(rest)),
         None => (None, None),
@@ -229,6 +237,18 @@ fn split_legacy_script(kind: &str, rest: &str) -> Result<(String, String, Params
         if http || !first.text.contains('=') {
             value = first.text.clone();
             from = first.to;
+            // An argument fills a cron expression in unquoted, its fields apart.
+            if kind == "cron" {
+                for field in fields
+                    .iter()
+                    .skip(1)
+                    .take_while(|field| !field.text.contains('='))
+                {
+                    value.push(' ');
+                    value.push_str(&field.text);
+                    from = field.to;
+                }
+            }
         }
     }
     let mut params = script_params(rest.get(from..).unwrap_or_default())?;
@@ -335,11 +355,11 @@ mod tests {
     #[test]
     fn script_params_keep_what_they_quote() {
         let params = script_params(
-            r#"pattern="^https://a\.com/\"q\",x",argument=[{a},{b}],max=\d{1,3},class=[,],json="{\"k\":\"a\\"b\"}""#,
+            r#"pattern="^https://a\.test/\"q\",x",argument=[{a},{b}],max=\d{1,3},class=[,],json="{\"k\":\"a\\"b\"}""#,
         )
         .unwrap();
         for (key, want) in [
-            ("pattern", r#"^https://a\.com/"q",x"#),
+            ("pattern", r#"^https://a\.test/"q",x"#),
             ("argument", "[{a},{b}]"),
             ("max", r"\d{1,3}"),
             ("class", "[,]"),

@@ -43,6 +43,7 @@ pub struct DelayResult {
 
 #[derive(Clone, Debug)]
 pub struct DnsRecord {
+    pub id: u64,
     pub domain: String,
     pub qtype: String,
     pub initiator: Initiator,
@@ -60,6 +61,8 @@ pub enum ResourceKind {
     ProxyProvider,
     RuleProvider,
     Geo,
+    /// The remote files of the MITM module of that name.
+    MitmModule,
 }
 
 /// What a finished fetch did to the content in force.
@@ -207,6 +210,21 @@ pub struct TrafficDelta {
     pub download: u64,
 }
 
+/// What a MITM script posted with `$notification.post`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptNotification {
+    pub script: String,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+    /// What opening it opens; empty when the script gave nothing.
+    pub url: String,
+    pub at: SystemTime,
+    /// The `connection.watch` id of the upstream connection the script's exchange went out on.
+    pub connection: Option<u64>,
+    pub exchange: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     Log(LogRecord),
@@ -218,6 +236,7 @@ pub enum CoreEvent {
     RouteChanged(RouteView),
     DialerLoop(Arc<str>),
     State(StateChange),
+    ScriptNotification(ScriptNotification),
 }
 
 /// Check `enabled` before building an event: Android runs without a listener for
@@ -233,8 +252,8 @@ pub trait EventSink: Send + Sync {
         true
     }
 
-    /// A listed connection ended. `seq` is the record's.
-    fn closed(&self, _seq: u64) {}
+    /// A listed connection ended; its counters no longer move.
+    fn closed(&self, _record: &ConnRecord) {}
 }
 
 pub struct NullSink;

@@ -21,6 +21,8 @@ pub(crate) enum Yield {
     /// checks ran, unanswered, before this one in the same rule.
     Ip(u32),
     Process,
+    /// The verdict of the rule script the program numbers so.
+    Script(u32),
 }
 
 pub(crate) type EvResult = Result<bool, Yield>;
@@ -83,6 +85,8 @@ pub(crate) enum Node {
     InName(Box<[Box<str>]>),
     RematchName(Box<[Box<str>]>),
     InType(u8),
+    Url(Box<fancy_regex::Regex>),
+    UserAgent(Box<[u8]>),
     Process {
         by_name: bool,
         mode: ProcessMode,
@@ -101,6 +105,22 @@ pub(crate) enum Node {
     And(Box<[Node]>),
     Or(Box<[Node]>),
     Not(Box<Node>),
+    /// A domain rule with `extended-matching`, which holds for any of the flow's names.
+    Extended(Box<Node>),
+    Script {
+        id: u32,
+        resolves: bool,
+    },
+}
+
+impl Node {
+    pub(crate) fn extended(node: Node, extended: bool) -> Node {
+        if extended {
+            Node::Extended(Box::new(node))
+        } else {
+            node
+        }
+    }
 }
 
 pub(crate) fn inbound_bit(kind: InboundKind) -> u8 {
@@ -127,11 +147,25 @@ pub(crate) struct Ev<'a> {
     quiet: bool,
     budget: u32,
     counted: u32,
-    /// The last `false` came from a geo database still loading, so `NOT` keeps it from matching.
+    /// The last `false` came from a geo database still loading or an HTTP request not read,
+    /// so `NOT` keeps it from matching.
     pub(crate) unknown: bool,
+    /// An HTTP rule was left undecided for want of the request.
+    pub(crate) http_gap: bool,
 }
 
 impl<'a> Ev<'a> {
+    /// The names besides `host` an `extended-matching` rule is matched against.
+    pub(crate) fn other_hosts(&self) -> [Option<&'a str>; 2] {
+        let state = self.state;
+        let host = self.host;
+        let other = |name: Option<&'a str>| name.filter(|name| !name.is_empty() && *name != host);
+        [
+            other(state.dialed.as_deref()),
+            other(state.http.as_deref().map(|http| &*http.host)),
+        ]
+    }
+
     pub(crate) fn new(
         flow: &'a FlowMeta,
         state: &'a RouteState,
@@ -152,6 +186,7 @@ impl<'a> Ev<'a> {
             budget: replay,
             counted: 0,
             unknown: false,
+            http_gap: false,
         }
     }
 
@@ -215,6 +250,38 @@ impl<'a> Ev<'a> {
         }))
     }
 
+    fn script(&mut self, id: u32, resolves: bool) -> EvResult {
+        if resolves {
+            self.dst_ip(true)?;
+        }
+        let verdict = self.state.scripts.iter().find(|(asked, _)| *asked == id);
+        verdict
+            .map(|(_, matched)| *matched)
+            .ok_or(Yield::Script(id))
+    }
+
+    fn not(&mut self, child: &Node) -> EvResult {
+        let matched = self.eval(child)?;
+        if matched {
+            self.unknown = false;
+        }
+        Ok(!matched && !self.unknown)
+    }
+
+    fn any_name(&mut self, child: &Node) -> EvResult {
+        let host = self.host;
+        let mut matched = self.eval(child)?;
+        for other in self.other_hosts().into_iter().flatten() {
+            if matched {
+                break;
+            }
+            self.host = other;
+            matched = self.eval(child)?;
+        }
+        self.host = host;
+        Ok(matched)
+    }
+
     pub(crate) fn eval(&mut self, node: &Node) -> EvResult {
         self.unknown = false;
         Ok(match node {
@@ -264,10 +331,9 @@ impl<'a> Ev<'a> {
                 }
                 None => false,
             },
-            Node::Cidr { net, src, resolves } => match self.view_ip(*src, *resolves)? {
-                Some(ip) => net.contains(ip),
-                None => false,
-            },
+            Node::Cidr { net, src, resolves } => self
+                .view_ip(*src, *resolves)?
+                .is_some_and(|ip| net.contains(ip)),
             Node::IpSuffix {
                 ip: rule,
                 bits,
@@ -300,6 +366,7 @@ impl<'a> Ev<'a> {
                 names.iter().any(|n| &**n == name)
             }
             Node::InType(mask) => mask & inbound_bit(self.flow.inbound.kind) != 0,
+            Node::Url(_) | Node::UserAgent(_) => self.http_rule(node),
             Node::Process { by_name, mode } => {
                 let (name, path, _) = self.process()?;
                 let target = if *by_name { name } else { path };
@@ -361,14 +428,39 @@ impl<'a> Ev<'a> {
                 self.unknown = unknown;
                 false
             }
-            Node::Not(child) => {
-                let matched = self.eval(child)?;
-                if matched {
-                    self.unknown = false;
-                }
-                !matched && !self.unknown
-            }
+            Node::Not(child) => self.not(child)?,
+            Node::Extended(child) => self.any_name(child)?,
+            Node::Script { id, resolves } => self.script(*id, *resolves)?,
         })
+    }
+}
+
+impl Ev<'_> {
+    /// URL-REGEX and USER-AGENT read the request once it is read; before then USER-AGENT reads
+    /// the proxy CONNECT's User-Agent when there was one, and either is undecided otherwise.
+    fn http_rule(&mut self, node: &Node) -> bool {
+        let (state, flow) = (self.state, self.flow);
+        match node {
+            Node::Url(regex) => match &state.http {
+                Some(http) => regex.is_match(&*http.url).unwrap_or(false),
+                None => self.undecided_http(),
+            },
+            Node::UserAgent(pattern) => {
+                let agent = match (&state.http, &flow.inbound.user_agent) {
+                    (Some(http), _) => http.user_agent.as_deref(),
+                    (None, Some(agent)) => Some(&**agent),
+                    (None, None) => return self.undecided_http(),
+                };
+                agent.is_some_and(|agent| wildcard_match(pattern, agent.as_bytes(), false))
+            }
+            _ => false,
+        }
+    }
+
+    fn undecided_http(&mut self) -> bool {
+        self.unknown = true;
+        self.http_gap = true;
+        false
     }
 }
 

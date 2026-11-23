@@ -4,23 +4,31 @@
 mod heads;
 mod hosts;
 mod issue;
+pub mod module;
+pub mod modules;
 mod pattern;
+mod relax;
 mod rules;
 mod script;
 pub mod text;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use heads::{HeadConditionsDef, REQUEST_HEAD, RESPONSE_HEAD};
-pub use hosts::{HostEntryDef, SourceEntryDef, parse_host_line, parse_source_line};
+pub use hosts::{
+    HostEntryDef, IP_ADDRESS, IPV4_ADDRESS, IPV6_ADDRESS, SIMPLE_HOSTNAME, SourceEntryDef,
+    parse_host_line, parse_source_line,
+};
 pub use issue::{IssueKind, LineError};
-pub use pattern::{MULTILINE, check_multiline, check_pattern, multiline};
+pub use pattern::{MULTILINE, check_multiline, check_pattern, multiline, parses, regex_source};
+pub use relax::relax;
 pub use rules::{
-    BodyActionDef, BodyRewriteDef, HeaderEditDef, HeaderRewriteDef, MapLocalBody, MapLocalDef,
-    UrlAction, UrlRewriteDef, parse_body_rewrite, parse_header_rewrite, parse_map_local,
-    parse_url_rewrite,
+    BodyActionDef, BodyRewriteDef, DataType, HeaderEditDef, HeaderRewriteDef, MapLocalBody,
+    MapLocalDef, UrlAction, UrlRewriteDef, parse_body_rewrite, parse_header_rewrite,
+    parse_map_local, parse_url_rewrite,
 };
 pub use script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptDef, ScriptKind,
@@ -47,6 +55,9 @@ pub struct MitmSection {
     pub enable: bool,
     #[serde(deserialize_with = "null_default")]
     pub hostname: Vec<String>,
+    /// Surge's entries taken out of `hostname` once the modules' are in, kept to turn back on.
+    #[serde(deserialize_with = "null_default")]
+    pub hostname_disabled: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub skip_server_cert_verify: bool,
     /// Hosts whose servers' certificates go unchecked while the switch above is off, as a
@@ -86,6 +97,24 @@ pub struct MitmSection {
     pub h2: bool,
     #[serde(deserialize_with = "null_default")]
     pub limits: MitmLimits,
+    /// Modules in force, in the order their lines follow the section's own.
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub modules: Vec<modules::ModuleSpec>,
+    /// A module's policy name, by the outbound it stands for.
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub module_policy: BTreeMap<String, String>,
+    /// The language modules' requirements read, as `zh-Hans`.
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub module_language: String,
 }
 
 /// Budgets as written; zero or less keeps the engine's default.
@@ -120,6 +149,8 @@ pub struct MitmLine<T> {
     pub index: usize,
     pub text: String,
     pub read: T,
+    /// The module whose line it is; none for the profile's own.
+    pub origin: Option<Arc<str>>,
 }
 
 /// A line of comma-separated items: those that read, and what was wrong with the others.
@@ -142,6 +173,7 @@ pub struct MitmDef {
     pub h2: bool,
     pub limits: MitmLimits,
     pub hostname: Vec<MitmLine<Items<HostEntryDef>>>,
+    pub hostname_disabled: Vec<MitmLine<Items<HostEntryDef>>>,
     pub skip_server_cert_verify_hostname: Vec<MitmLine<Items<HostEntryDef>>>,
     pub client_source_address: Vec<MitmLine<Items<SourceEntryDef>>>,
     pub url_rewrite: Vec<MitmLine<Read<UrlRewriteDef>>>,
@@ -150,6 +182,29 @@ pub struct MitmDef {
     pub map_local: Vec<MitmLine<Read<MapLocalDef>>>,
     pub request_body_mock: Vec<MitmLine<Read<MapLocalDef>>>,
     pub script: Vec<MitmLine<Read<ScriptDef>>>,
+    /// The section has a `modules` list, which then names every module the host has.
+    pub modules_listed: bool,
+}
+
+impl MitmDef {
+    /// Marks every line as `origin`'s.
+    pub fn mark_origin(&mut self, origin: &Arc<str>) {
+        fn mark<T>(lines: &mut [MitmLine<T>], origin: &Arc<str>) {
+            for line in lines {
+                line.origin = Some(origin.clone());
+            }
+        }
+        mark(&mut self.hostname, origin);
+        mark(&mut self.hostname_disabled, origin);
+        mark(&mut self.skip_server_cert_verify_hostname, origin);
+        mark(&mut self.client_source_address, origin);
+        mark(&mut self.url_rewrite, origin);
+        mark(&mut self.header_rewrite, origin);
+        mark(&mut self.body_rewrite, origin);
+        mark(&mut self.map_local, origin);
+        mark(&mut self.request_body_mock, origin);
+        mark(&mut self.script, origin);
+    }
 }
 
 /// A line that cannot be read, or the items of one that cannot.
@@ -170,13 +225,14 @@ fn each_line<T>(lines: &[String], read: impl Fn(&str) -> T) -> Vec<MitmLine<T>> 
                 index,
                 text: line.to_string(),
                 read: read(line),
+                origin: None,
             })
         })
         .collect()
 }
 
 /// A line's bad items as one error, of the first item's kind.
-fn host_items(line: &str) -> Items<HostEntryDef> {
+pub(crate) fn host_items(line: &str) -> Items<HostEntryDef> {
     let (items, errors) = parse_host_line(line);
     let error = errors.first().map(|first| {
         let message = errors
@@ -189,7 +245,7 @@ fn host_items(line: &str) -> Items<HostEntryDef> {
     Items { items, error }
 }
 
-fn source_items(line: &str) -> Items<SourceEntryDef> {
+pub(crate) fn source_items(line: &str) -> Items<SourceEntryDef> {
     let (items, error) = parse_source_line(line);
     Items { items, error }
 }
@@ -227,6 +283,7 @@ impl MitmDef {
             h2: section.h2,
             limits: section.limits,
             hostname: each_line(&section.hostname, host_items),
+            hostname_disabled: each_line(&section.hostname_disabled, host_items),
             skip_server_cert_verify_hostname: each_line(
                 &section.skip_server_cert_verify_hostname,
                 host_items,
@@ -240,6 +297,7 @@ impl MitmDef {
                 parse_map_local(line, true)
             }),
             script: each_line(&section.script, parse_script),
+            modules_listed: false,
         }
     }
 
@@ -255,6 +313,7 @@ impl MitmDef {
             h2,
             limits,
             hostname,
+            hostname_disabled,
             skip_server_cert_verify_hostname,
             client_source_address,
             url_rewrite,
@@ -263,6 +322,7 @@ impl MitmDef {
             map_local,
             request_body_mock,
             script,
+            modules_listed: _,
         } = self;
         *enable == other.enable
             && *skip_server_cert_verify == other.skip_server_cert_verify
@@ -272,6 +332,7 @@ impl MitmDef {
             && *h2 == other.h2
             && *limits == other.limits
             && same_reads(hostname, &other.hostname)
+            && same_reads(hostname_disabled, &other.hostname_disabled)
             && same_reads(
                 skip_server_cert_verify_hostname,
                 &other.skip_server_cert_verify_hostname,
@@ -288,6 +349,7 @@ impl MitmDef {
     /// The lines that cannot be read, list by list in the order the engine reads them.
     pub fn bad_lines(&self) -> impl Iterator<Item = BadLine<'_>> {
         bad("hostname", &self.hostname, unread)
+            .chain(bad("hostname-disabled", &self.hostname_disabled, unread))
             .chain(bad(
                 "skip-server-cert-verify-hostname",
                 &self.skip_server_cert_verify_hostname,
@@ -322,6 +384,9 @@ pub(crate) fn load(
     lines: &BTreeMap<String, Vec<u32>>,
     report: &mut LoadReport,
 ) -> MitmDef {
+    let listed = section
+        .get("modules")
+        .is_some_and(|modules| !modules.is_null());
     let section = match serde_json::from_value(serde_json::Value::Object(section.clone())) {
         Ok(section) => section,
         Err(err) => {
@@ -333,7 +398,8 @@ pub(crate) fn load(
             return MitmDef::default();
         }
     };
-    let def = MitmDef::read(&section);
+    let mut def = MitmDef::read(&section);
+    def.modules_listed = listed;
     if def.enable {
         for line in def.bad_lines() {
             let at = lines
@@ -386,7 +452,7 @@ mitm:
     - \"# note\"
     - (broken _ reject
   script:
-    - x = type=dns,script-path=a.js
+    - x = type=network-changed,script-path=a.js
 ",
         );
         assert_eq!(
@@ -408,7 +474,7 @@ mitm:
                 (
                     "mitm_line".into(),
                     "mitm.script[0]".into(),
-                    "line 10: \"x = type=dns,script-path=a.js\": dns scripts are not supported"
+                    "line 10: \"x = type=network-changed,script-path=a.js\": network-changed scripts are not supported"
                         .into(),
                 ),
             ]

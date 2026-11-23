@@ -96,6 +96,8 @@ pub enum BodyActionDef {
     Replace(Vec<(String, String)>),
     /// A jq expression, compiled where the rule runs.
     Jq(String),
+    /// A jq file in the resources directory, read where the rule is compiled.
+    JqFile(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,22 +109,43 @@ pub struct BodyRewriteDef {
 }
 
 /// Where a `map-local` answer's body comes from: the line's `data` as text, a decoded
-/// base64 one, a file of that name in the resources directory, or the 1x1 GIF.
+/// base64 one, a file of that name in the resources directory (with `base64`, holding base64
+/// text to decode), or the 1x1 GIF.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MapLocalBody {
     Text,
     TinyGif,
     Base64(Vec<u8>),
+    File { base64: bool },
+}
+
+/// How a `map-local` line names where its body comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataType {
+    Text,
+    TinyGif,
+    Base64,
     File,
 }
 
-impl MapLocalBody {
-    pub fn data_type(&self) -> &'static str {
+impl DataType {
+    pub fn name(self) -> &'static str {
         match self {
-            MapLocalBody::Text => "text",
-            MapLocalBody::TinyGif => "tiny-gif",
-            MapLocalBody::Base64(_) => "base64",
-            MapLocalBody::File => "file",
+            DataType::Text => "text",
+            DataType::TinyGif => "tiny-gif",
+            DataType::Base64 => "base64",
+            DataType::File => "file",
+        }
+    }
+}
+
+impl MapLocalBody {
+    pub fn data_type(&self) -> DataType {
+        match self {
+            MapLocalBody::Text => DataType::Text,
+            MapLocalBody::TinyGif => DataType::TinyGif,
+            MapLocalBody::Base64(_) => DataType::Base64,
+            MapLocalBody::File { .. } => DataType::File,
         }
     }
 }
@@ -409,7 +432,7 @@ fn unwrap_quotes(text: &str) -> &str {
     text
 }
 
-fn mime_by_extension(name: &str) -> Option<&'static str> {
+pub(crate) fn mime_by_extension(name: &str) -> Option<&'static str> {
     let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
         "avif" => "image/avif",
@@ -457,8 +480,9 @@ pub fn parse_map_local(line: &str, request: bool) -> Result<MapLocalDef, LineErr
             MapLocalBody::Base64(decode_base64(data).map_err(|err| err.within("data"))?),
             "application/octet-stream",
         ),
+        "json" => (MapLocalBody::Text, "application/json"),
         "" | "file" => (
-            MapLocalBody::File,
+            MapLocalBody::File { base64: false },
             mime_by_extension(data).unwrap_or("application/octet-stream"),
         ),
         other => {

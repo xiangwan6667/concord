@@ -4,6 +4,7 @@ use super::*;
 pub(crate) struct UdpNat {
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
     pub(super) slots: DashMap<SessionKey, Arc<OnceCell<Arc<Session>>>>,
+    /// Counts the idle sweep's ticks.
     pub(super) clock: AtomicU32,
     pub(super) scanning: AtomicBool,
 }
@@ -156,7 +157,7 @@ pub(super) fn start_flow(
         forget_round_flow();
         inner.nat.evict_oldest();
     }
-    let mut queue = VecDeque::with_capacity(4);
+    let mut queue = VecDeque::new();
     queue.push_back(Queued::unsent(payload.as_slice()));
     let flow = Arc::new(Flow {
         ready: OnceLock::new(),
@@ -168,7 +169,7 @@ pub(super) fn start_flow(
     start_scanner(inner);
 
     let task = establish(inner.clone(), runtime, flow, id, state, reply);
-    inner.handle.spawn(task);
+    inner.tasks.spawn_to_end(task);
 }
 
 pub(super) async fn establish(
@@ -179,17 +180,23 @@ pub(super) async fn establish(
     mut state: FlowState,
     reply: Arc<dyn UdpReply>,
 ) {
-    finish_sniffing(&flow, &mut state).await;
-    let _ = pre_handle(&mut state, &runtime.dns);
-
-    match connect(&inner, &runtime, &flow, &id, &mut state, reply).await {
-        Ok(()) => {}
-        Err(err) => {
+    let closing = inner.table.closing();
+    let set_up = async {
+        finish_sniffing(&flow, &mut state).await;
+        let _ = pre_handle(&mut state, &runtime.dns);
+        connect(&inner, &runtime, &flow, &id, &mut state, reply).await
+    };
+    match closing.run_until_cancelled(set_up).await {
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
             tracing::debug!(
                 "[UDP] {} --> {} failed: {err}",
                 state.source_detail(),
                 state.remote_text()
             );
+            inner.nat.flows.remove(&id);
+        }
+        None => {
             inner.nat.flows.remove(&id);
         }
     }
@@ -227,7 +234,10 @@ pub(super) async fn connect(
             tracing::warn!("[UDP] Parse metadata failed: {err}");
         })?;
 
-    let target = resolve_target(runtime, state, &decision).await?;
+    let (target, queries) =
+        concord_common::query_trail::traced(resolve_target(runtime, state, &decision)).await;
+    state.note_queries(queries);
+    let target = target?;
     let session = session_for(inner, runtime, state, &decision, &reply, &target).await?;
 
     if let (Some(origin), Some(ip)) = (id.dst.ip(), target.ip()) {
@@ -248,7 +258,7 @@ pub(super) async fn resolve_target(
     let Address::Domain(host, port) = &pure else {
         return Ok(pure);
     };
-    let env = runtime.outbounds.env();
+    let env = runtime.env_for(state);
     let cx = DialCx::new(
         &env,
         Initiator::Other,
@@ -271,7 +281,7 @@ pub(super) async fn resolve_target(
     let version = decision.leaf.info().ip_version;
     let ips = timeout(
         ASSOCIATE_TIMEOUT,
-        runtime.dns_lookup(host, version, initiator),
+        runtime.dns_lookup(state, host, version, initiator),
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;

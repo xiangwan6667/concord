@@ -57,7 +57,7 @@ Four roles take part, and each one is measured:
 |---|---|
 | core | the core under test: `concord` driven over its control connection (`core.hello`, `core.init`, `config.apply`, `engine.start`), or mihomo with `-d -f` |
 | server | mihomo, or sing-box for Hysteria v1; the serving process is measured for each case |
-| origin | `concord-bench origin`: TCP source, sink, echo and close-first, and UDP echo |
+| origin | `concord-bench origin`: TCP source, sink, echo and close-first, UDP echo, and HTTPS and plain HTTP answering 64 bytes |
 | client | the harness, generating load through the core's SOCKS5 mixed port, or through its TUN device with `--tun` |
 
 For each case, every core starts on its own port and stays up. Rounds run the cores in rotating order (AB, BA, ...), so
@@ -66,6 +66,15 @@ trial measures over a window that opens after `warmup`. `idle`, `startup` and `l
 trial. With `--fresh-cores`, the other workloads also start every core afresh for each round, with a warmup trial per
 process, so an interval covers process starts rather than only connections. Concord is stopped by closing its control connection, as a host does when it quits; mihomo by SIGTERM, and on
 Windows by terminating it, so `stop_ms` only compares on Unix.
+
+Without `--tun`, all cores of a case (with `--fresh-cores`, of a round) run at the same time, from the first warmup
+to the last trial, so they share the kernel. A change whose effect lives in kernel-global state (a static key, a
+sysctl, a socket or other object held for the process) applies to every arm while the candidate is up, and its A/B in
+one call reads close to zero. Holding one UDP_GRO socket per process keeps the kernel's UDP encapsulation keys from
+flipping on each per-connection QUIC socket: run against `main` in one call, `main` stopped flipping as well and
+stream-one `tcp-crr` read flat, while separate calls showed -22% CPU per connection. Measure such a change with each
+Concord arm in its own call, every call with the Go reference, the calls alternating order from round to round, and
+check that `main` still shows the gap against Go of its own calls before reading candidate against `main`.
 
 The control connection is a Unix socket on macOS and Linux and a named pipe on Windows. On Android it is a loopback TCP
 port, because SELinux does not let the shell user create socket files.
@@ -163,22 +172,41 @@ macOS has no CPU affinity, so every process competes for the same CPUs. There, c
 throughput ceilings, and check `wait_share` and the `*_cores` columns. The harness warns when you are on battery or the
 load average is high.
 
-`--keep-awake` (Linux) runs an idle-priority busy loop on every CPU the harness may use, for the whole run: one
-`SCHED_IDLE` process per CPU that calls `sched_yield` in a loop, which gives way to anything runnable and only keeps the
-CPU from sleeping. It is a control for a lightly loaded run on a VM (a rate cap, a paced server). There a CPU that
-sleeps between short bursts charges the processes several times more for the same work, and the arm whose timing lets
-it sleep more looks the more expensive one, down to the origin and the client. On the Linux VM, `direct` over TUN at
-1 Gbit/s read Concord 47% above sing-box in core CPU per GB without the loops; with them both arms fell about fourfold
-and Concord read 2% below downstream and 13% below upstream; downstream the origin's and the client's CPU, about twice
-apart between the arms without, came within 10% (loops started by hand). Run both and report both.
+`--keep-awake` (Linux, macOS and Windows) runs a lowest-priority busy loop on every CPU the harness may use, for the
+whole run. On Linux it is one `SCHED_IDLE` process per CPU that calls `sched_yield` in a loop, which gives way to
+anything runnable and only keeps the CPU from sleeping; on Windows it is one process per CPU in the idle priority class
+that spins without a system call; on macOS it is one process per CPU at nice 20 that enters the kernel with a
+zero-timeout `select` on every pass. macOS has no idle class, so its loops still take CPU from a run that wants all of
+it: use them there only for a rate-capped cell. It is a control for a lightly loaded run on a VM (a rate cap, a paced
+server). There a CPU that sleeps between short bursts charges the processes several times more for the same work, and
+the arm whose timing lets it sleep more looks the more expensive one, down to the origin and the client. On the Linux
+VM, `direct` over TUN at 1 Gbit/s read Concord 47% above sing-box in core CPU per GB without the loops; with them both
+arms fell about fourfold and Concord read 2% below downstream and 13% below upstream; downstream the origin's and the
+client's CPU, about twice apart between the arms without, came within 10% (loops started by hand). Run both and report
+both.
 
-A loop that never enters the kernel is not a control. The VM's kernel (7.0, `PREEMPT_LAZY`, HZ 1000) lets a woken task
+On Linux a loop that never enters the kernel is not a control. The VM's kernel (7.0, `PREEMPT_LAZY`, HZ 1000) lets a woken task
 preempt it only at the next tick, so the run is batched to the tick instead of kept awake: the core's context switches
 fall to exactly 1000 per second, `wait_share` rises above 10, the ACKs it sends per MB drop by up to two thirds and
 `udp-stream` RTT goes from 0.6 ms to 4 ms. Read a run with the loops only when its context switches per second,
 `wait_share` (below 1) and ACKs per MB match the run without them. `results.json` lists the loops under
 `env.keep_awake` with their pids and how many were still running when the harness stopped them; a loop also dies with
 the harness.
+
+The same accounting shows on the other VMs and in any lightly loaded reading, and it reaches the peer server's CPU as
+much as the core's. Over `--link lossy` and `--link wan` on the Linux VM the loops cut the server's CPU per GB about
+fourfold in both arms, and Concord's excess over Go on TUIC and ShadowQUIC Brutal from 10-12% to 2-6%; they also raised
+both arms' packets to the server per MB by about half, so by the rule above that pass does not judge, and the VM cannot
+settle such a gap within 5%. On the macOS VM at `--origin-rate 1000`, one lowest-priority loop cut both arms' server
+CPU per GB by 70% and moved ss-aes128 from 9% above Go to 2% below. That loop, started by hand as
+`nice -n 20 perl -e 'while (1) { select(undef, undef, undef, 0) }'`, is what `--keep-awake` runs on macOS, one per
+CPU. For Windows see Windows.
+
+The loops are not a control everywhere. They leave connection-rate and request-response gaps standing: TUN
+single-queue `tcp-rr` cost 47% more CPU per transaction than sing-box without them and 56% with them, while both arms'
+transactions per second tripled. At full speed on macOS, where nothing is pinned, the loop takes CPU from the measured
+processes: beside it Concord's ss-aes128 download fell 19% and the server's CPU per GB rose 64%. Use them for capped
+and paced runs, run both passes, and report both.
 
 ### The 1 Gbit/s group
 
@@ -251,10 +279,24 @@ and a drift of at most 1.61%. The same case on the second machine is a separate 
 | `idle` | KiB per held connection, KiB still held after they close, fds per connection, time to open them all |
 | `startup` | spawn to first proxied byte, idle memory, threads, fds, CPU spent starting, time to exit after SIGTERM |
 | `large` | a generated profile (quick tier 5k proxies and 50k rules, full tier 20k and 200k): time to ready, peak and settled memory |
+| `mitm-rr`, `mitm-h2-rr` | `mitm` cases: a 64-byte POST and its answer over one HTTPS connection, HTTP/1.1 or HTTP/2, with `tcp-rr`'s metrics and `decrypted` (1 when the core answered the handshake with its own certificate) |
+| `mitm-crr` | `mitm` cases: TLS connect, one HTTP/1.1 exchange, close, with `tcp-crr`'s metrics |
+| `http-rr` | `mitm` cases: `mitm-rr` over plain HTTP/1.1 |
 
 Upload rates come from the origin's receive counter, which it reports every 100 ms, not from the client's send
 calls, so socket buffers cannot inflate them. `interval_cv` and `interval_p10_gbps` show how steady the 100 ms rates
 were.
+
+The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (mihomo has no MITM): `mitm-off`
+(no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on requests),
+`mitm-route` and `mitm-rewrite` (`--mitm-rules N`, default 100, URL-REGEX routing rules or url-rewrite lines that never
+match), `mitm-script` (an http-request script that changes nothing on every request) and `mitm-modules` (every module
+of the corpus `CONCORD_MODULE_CORPUS` names at build time on, or of the samples in `crates/config/tests/data/modules`
+without it (`commands.md`), the remote files each reads served by the origin, `--mitm-resource-bytes N`
+each, default 16384, as scripts and jq filters the core compiles; every other connection is rejected, so nothing leaves
+the machine, and with 0 the files fail at once). The origin makes a CA per run and signs its own certificate with it; the core reads it
+from `<home>/mitm`, and the client trusts only it. On these cases `idle` holds HTTPS connections after one exchange.
+Neither tier lists them; name them with `--cases`.
 
 The `quick` tier is the SOCKS part of the representative set (`performance.md` has the rest): `direct`, `ss-aes128`,
 `trojan-tls`, `vmess-grpc-tls` and `hysteria2` with the throughput, latency, UDP and startup workloads, 5 rounds of 3 s
@@ -383,6 +425,29 @@ showed up in the server's per-chunk sleep and pacer queue, not in the core:
 start /low /affinity 1 powershell -NoProfile -Command "while ($true) {}"
 ```
 
+One busy vCPU matters beyond timer-paced servers. With such a loop pinned to vCPU 5 instead, `vmess-grpc-tls`
+`tcp-up`, whose plain non-blocking writer stalls for a timer tick against Concord, read 26% below Go instead of 79%.
+`tcp-crr` did not move toward Go: ss-aes128 and trojan-tls tied without the loop and trailed by 13% with it, and tuic
+trailed by 22% either way.
+
+The peer server's CPU in a capped download is the same effect. At `--origin-rate 1000` the mihomo server, the same
+binary in both arms, read 20% (ss-aes128) and 28% (vmess) more CPU per GB under Concord than under Go, in pairs whose
+rates were within 1%. With the loop on vCPU 5 it read 2% less and 3% more, and cost 25-58% as much in both arms. With
+`--keep-awake`, a loop on each of the six vCPUs, it read 12% and 7% less, and every pair's rates were within 1%. A
+kernel trace of one pair without a loop showed the same work run more slowly: the server made the same system calls
+per MB in both arms (153 `NtDeviceIoControlFile` for ss-aes128), each took 38-50% longer under Concord, and its user
+time was a third longer. Concord's core and the load generator use less CPU than Go's, so the VM is idler in Concord's
+arm; what makes an idler VM slower was not found. In the one pair that carried it, a loop timing 15 000 register
+operations on the server's vCPU ran faster in Concord's arm, so it is not the speed of plain computation. Read a server
+CPU difference from a capped Windows run only in the pass with the loops, and report both passes. The harness has no
+context switch counts on Windows, so the pass with `--keep-awake` was checked only for both arms holding the cap, not
+for the batching the Linux loops can cause.
+
+A background process does what the loop does, to whichever arm it lands on: in windows where one used 0.2 to 1 vCPU,
+every role's CPU per GB fell to between a third and a half. The VM therefore has Defender's real-time protection,
+Windows Update, search indexing and telemetry switched off. In one pass before that 10 of 12 pairs missed the 1% rate
+match; in one after it 5 of 6 matched.
+
 Connection-rate cases exhaust the VM's ephemeral ports on Windows defaults: 16 384 dynamic ports from 49152, TIME_WAIT
 held 120 s, and no loopback reuse such as Linux's `tcp_tw_reuse=2` (the Linux VM has 28 232 ports, 32768-60999, and a
 fixed 60 s TIME_WAIT). A tcp-crr window opens about 3 300 connections, and the core's own leg to the server can leave a
@@ -399,6 +464,8 @@ range. The setting persists across reboots; `start=49152 num=16384` restores the
 
 The Windows VM runs with PMU virtualization on. Absolute numbers taken with it off are not comparable with these. CPU
 sampling still fails there (`PROFILE` kernel sessions return 0x32), so there are no CPU profiles from this VM.
+`xperf -pmcsources` lists only the timer, and a process's cycle count stays at 2.9 to 3.4 billion per CPU second
+whether a window is cheap or dear, so cycles per byte there is CPU time in another unit, not a second measurement.
 
 Windows updates itself in the VM, and a new build can move every arm: from build 10.0.26300.9818 to 10.0.26300.9974,
 `tcp-crr` fell to about 40% of its rate on both arms. Name the build in each report (`ver`, or the
@@ -501,3 +568,45 @@ Its interop test is `gost_relay::gost_relay_round_trips_with_upstream_gost`; it 
 forward mode, TLS, smux, TCP and destination-bound UDP against upstream gost v3.
 CI's interop job runs both tests against gost v2.12.0 and v3.3.3, the releases they were written against
 (`.github/actions/gost`).
+
+## Group faults
+
+`concord-bench group-faults --scenario NAME --concord PATH --mihomo PATH --out DIR` runs one proxy group under one
+injected fault. It is a separate subcommand because it measures a request stream and the choices a group makes, not
+throughput, so it has no cases, workloads or rounds; one invocation is one run, and a job repeats it for rounds. It
+needs Linux and root (`ip`, `tc` and `iptables`), and removes every namespace named `cbg*` before it starts and when
+it ends, also on SIGTERM.
+
+Topology, all in network namespaces:
+
+| Namespace | Holds |
+|---|---|
+| `client` | the Concord under test, with a mixed port and four Shadowsocks `aes-128-gcm` nodes in one group (`--group-type`, default `url-test`, plus `--group-key KEY=VALUE`), `rules: [MATCH,g]`, and the request driver |
+| node 1 to 4 | one mihomo Shadowsocks server each, on its own veth to the client with its own netem round trip (`--delays`, default `60,20,80,40`, so the fastest is not the first); a second veth to the origin; `/etc/netns/<name>/hosts` names the sites |
+| `origin` | eight HTTPS sites (`site1.test` to `site8.test`), each on its own address on `lo`, with one certificate valid for all; their body names the source address of the request, which says which node carried it; and an HTTP endpoint for the group's health checks and an echo for readiness |
+
+The driver issues `--rate` requests a second, open loop, each on a fresh SOCKS5 connection with the site name sent to
+the proxy, then TLS and one HTTP/1.1 request, over the sites in turn. A request that takes longer than `--timeout`
+fails and is classed by the stage it was in. `requests.jsonl` has one line per event: requests (issue time, site,
+outcome and error class, total time, time to first byte, exit node, phase), health checks the origin saw, the
+group's selected node when the core's REST API reports a change, and marks. `summary.json` and `results.json` hold
+the failures per phase, the failure rate of requests through the faulted node, the time from the fault's start to the
+last failure, exit-node switches per site per hour, successes per node, health checks per node, and per node the
+connection-opening packets it saw and the flows the flow drop chose.
+
+A run is a warm-up (`--warmup`), the fault applied to the node with the lowest delay, and an observed phase
+(`--observe`, the scenario's own by default). Faults:
+
+- `blackhole` drops every packet to and from the node on its client link, with no reset.
+- `flowdrop` drops `--drop` of the new TCP flows to the node entirely. The connection tracker marks the chosen flow,
+  and the node's replies on it are dropped in `OUTPUT`; the first packet is let in, because dropping it before the
+  entry is confirmed discards the mark and the retransmitted SYN is drawn again.
+- `rate` limits each end of the node's link with `tbf` to `--rate-kbit`.
+- `site-reject` resets the node's connections to one site's address (`--reject-site`).
+- `local-down` takes the client's links down for `--down-secs`.
+- `jitter` moves every delay by up to `--jitter-ms` every `--jitter-period` seconds.
+- `scale` doubles every delay for the observed phase.
+
+The scenarios, by name in `concord-bench list`: S1 blackhole, S2 flowdrop, S3 rate, S4 site-reject, S6 jitter with
+`tolerance: 0`, S6b doubled delays, S7 an idle phase of `--idle-secs` before the observed phase, S8 local-down, S9 a
+single dropped flow. A route change on the client has no scenario yet.

@@ -1,13 +1,14 @@
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
-use concord_common::stream_buffer::StreamBuffer;
-use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
+use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
+use concord_common::{BoxRead, BoxStream, Tasks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,6 +20,7 @@ use super::frame::{
 };
 use super::padding::{Padding, parse_map};
 use super::pool::Pool;
+use super::writer::FrameWriter;
 use crate::util::lock;
 
 const OUT_QUEUE: usize = 1;
@@ -27,7 +29,10 @@ const SYNACK_DEADLINE: Duration = Duration::from_secs(3);
 
 pub(super) enum Out {
     Data(Vec<u8>),
-    Owned(StreamBuffer),
+    Owned {
+        frame: StreamBuffer,
+        continued: bool,
+    },
     // These follow the data batch, retaining its extra frame slots until
     // the writer drains it without enlarging every channel item.
     FrameSlot,
@@ -35,7 +40,7 @@ pub(super) enum Out {
 }
 
 pub(super) enum Chunk {
-    Data(Bytes),
+    Data(StreamBuffer),
     Fin,
     Error(String),
 }
@@ -43,11 +48,13 @@ pub(super) enum Chunk {
 struct Entry {
     tx: mpsc::Sender<Chunk>,
     done: Arc<AtomicBool>,
+    reads: Arc<OnceLock<ReadBufferOptions>>,
 }
 
 pub(super) struct Session {
     pub(super) seq: u64,
     out: mpsc::Sender<Out>,
+    writer: Mutex<Option<FrameWriter>>,
     streams: Mutex<HashMap<u32, Entry>>,
     next_sid: AtomicU32,
     die: CancellationToken,
@@ -68,9 +75,18 @@ impl Session {
         client_metadata: &str,
     ) -> Arc<Session> {
         let (out, queue) = mpsc::channel(OUT_QUEUE);
+        let (source, sink) = conn.into_split();
+        let framer = Framer {
+            buffering: true,
+            buffer: Vec::new(),
+            padding_on: true,
+            counter: 0,
+            padding: padding.clone(),
+        };
         let session = Arc::new(Session {
             seq,
             out,
+            writer: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
             next_sid: AtomicU32::new(0),
             die: pool.tasks.child_token(),
@@ -78,24 +94,19 @@ impl Session {
             idle_since: Mutex::new(Instant::now()),
             synack_watch: Mutex::new(None),
             pool: Arc::downgrade(pool),
-            padding: padding.clone(),
+            padding,
             tasks: pool.tasks.clone(),
         });
         let settings = format!(
             "v=2\nclient={client_metadata}\npadding-md5={}",
-            padding.load().md5
+            session.padding.load().md5
         );
         session.queue(Out::Data(frame(CMD_SETTINGS, 0, settings.as_bytes())));
-        let (source, sink) = conn.into_split();
-        let framer = Framer {
-            buffering: true,
-            buffer: Vec::new(),
-            padding_on: true,
-            counter: 0,
-            padding,
-        };
-        pool.tasks
-            .spawn(write_loop(session.clone(), sink, queue, framer));
+        pool.tasks.spawn(write_loop(
+            session.clone(),
+            queue,
+            FrameWriter { sink, framer },
+        ));
         pool.tasks.spawn(read_loop(session.clone(), source));
         session
     }
@@ -129,6 +140,23 @@ impl Session {
         }
     }
 
+    pub(super) fn try_write_owned(
+        &self,
+        cx: &mut Context<'_>,
+        frame: &mut StreamBuffer,
+    ) -> io::Result<bool> {
+        if self.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let Ok(mut slot) = self.writer.try_lock() else {
+            return Ok(false);
+        };
+        match slot.as_mut() {
+            Some(writer) => writer.try_owned(cx, frame),
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn sender(&self) -> mpsc::Sender<Out> {
         self.out.clone()
     }
@@ -140,6 +168,7 @@ impl Session {
         let sid = self.next_sid.fetch_add(1, Ordering::AcqRel) + 1;
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
         let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(OnceLock::new());
         if sid >= 2 && self.peer_version.load(Ordering::Acquire) >= 2 {
             let session = self.clone();
             let watch = self.tasks.spawn(async move {
@@ -155,6 +184,7 @@ impl Session {
             Entry {
                 tx,
                 done: done.clone(),
+                reads: reads.clone(),
             },
         );
         let sent = async {
@@ -179,6 +209,7 @@ impl Session {
             self.clone(),
             rx,
             done,
+            reads,
         ))
     }
 
@@ -208,6 +239,32 @@ impl Session {
         }
     }
 
+    /// Reads a data frame into a buffer with the room its stream's writer asked for, so the
+    /// stream can hand the frame on whole.
+    async fn push(&self, source: &mut BoxRead, sid: u32, len: usize) -> io::Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let target = lock(&self.streams)
+            .get(&sid)
+            .map(|entry| (entry.tx.clone(), entry.reads.get().copied()));
+        let options = match target.as_ref().and_then(|(_, options)| *options) {
+            Some(options) => options,
+            None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
+        };
+        let mut buffer = options.take_for_read(len, 0)?;
+        let payload = buffer
+            .spare_mut()
+            .get_mut(..len)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        source.read_exact(payload).await?;
+        buffer.advance(len)?;
+        if let Some((tx, _)) = target {
+            let _ = tx.send(Chunk::Data(buffer)).await;
+        }
+        Ok(())
+    }
+
     async fn dispatch(self: &Arc<Self>, source: &mut BoxRead) -> io::Result<()> {
         loop {
             let mut header = [0u8; HEADER];
@@ -215,11 +272,14 @@ impl Session {
             let [cmd, a, b, c, d, hi, lo] = header;
             let sid = u32::from_be_bytes([a, b, c, d]);
             let len = usize::from(u16::from_be_bytes([hi, lo]));
+            if cmd == CMD_PSH {
+                self.push(source, sid, len).await?;
+                continue;
+            }
             let mut payload = vec![0u8; len];
             let has_payload = matches!(
                 cmd,
-                CMD_PSH
-                    | CMD_SYNACK
+                CMD_SYNACK
                     | CMD_WASTE
                     | CMD_SETTINGS
                     | CMD_ALERT
@@ -232,12 +292,6 @@ impl Session {
                 payload.clear();
             }
             match cmd {
-                CMD_PSH if !payload.is_empty() => {
-                    let tx = lock(&self.streams).get(&sid).map(|entry| entry.tx.clone());
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Chunk::Data(Bytes::from(payload))).await;
-                    }
-                }
                 CMD_SYNACK => {
                     if let Some(watch) = lock(&self.synack_watch).take() {
                         watch.abort();
@@ -285,48 +339,54 @@ async fn read_loop(session: Arc<Session>, mut source: BoxRead) {
     session.close();
 }
 
-async fn write_loop(
-    session: Arc<Session>,
-    mut sink: BoxWrite,
-    mut queue: mpsc::Receiver<Out>,
-    mut framer: Framer,
-) {
-    loop {
-        let next = tokio::select! {
-            _ = session.die.cancelled() => break,
-            next = queue.recv() => next,
-        };
-        let Some(next) = next else {
-            break;
-        };
-        let writes = match next {
-            Out::Owned(buffer) if framer.passes_through() => {
-                if sink.write_all(buffer.as_slice()).await.is_err() || sink.flush().await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            Out::Owned(buffer) => framer.push(buffer.as_slice().to_vec()),
-            Out::Data(bytes) => framer.push(bytes),
-            Out::FrameSlot => continue,
-            Out::Unbuffer => {
-                framer.buffering = false;
-                None.into_iter().chain(Vec::new())
-            }
-        };
-        let mut failed = false;
-        for write in writes {
-            if sink.write_all(&write).await.is_err() {
-                failed = true;
-                break;
-            }
-        }
-        if failed || (!framer.buffering && sink.flush().await.is_err()) {
-            break;
-        }
+async fn next_write(
+    queue: &mut mpsc::Receiver<Out>,
+    local: &mut Option<FrameWriter>,
+    shared: &Mutex<Option<FrameWriter>>,
+) -> Option<(Out, FrameWriter)> {
+    if local.is_some() {
+        let out = queue.recv().await?;
+        return local.take().map(|writer| (out, writer));
     }
+    poll_fn(|cx| {
+        // Claim the shared writer before dequeue releases the FIFO slot.
+        let mut slot = lock(shared);
+        let out = ready!(queue.poll_recv(cx));
+        Poll::Ready(out.and_then(|out| slot.take().map(|writer| (out, writer))))
+    })
+    .await
+}
+
+async fn write_loop(session: Arc<Session>, mut queue: mpsc::Receiver<Out>, writer: FrameWriter) {
+    let mut local = Some(writer);
+    let stopped_writer = loop {
+        let next = tokio::select! {
+            _ = session.die.cancelled() => None,
+            next = next_write(&mut queue, &mut local, &session.writer) => next,
+        };
+        let Some((out, mut writer)) = next else {
+            break local.or_else(|| lock(&session.writer).take());
+        };
+        let continued = matches!(
+            out,
+            Out::Owned {
+                continued: true,
+                ..
+            }
+        );
+        if writer.send(out).await.is_err() {
+            break Some(writer);
+        }
+        if continued && writer.framer.passes_through() {
+            *lock(&session.writer) = Some(writer);
+        } else {
+            local = Some(writer);
+        }
+    };
     session.close();
-    let _ = sink.shutdown().await;
+    if let Some(mut writer) = stopped_writer {
+        let _ = writer.sink.shutdown().await;
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +414,7 @@ mod tests {
         let session = Arc::new(Session {
             seq: 1,
             out,
+            writer: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
             next_sid: AtomicU32::new(1),
             die: CancellationToken::new(),
@@ -367,7 +428,7 @@ mod tests {
         let (_, chunks) = mpsc::channel(1);
         let done = Arc::new(AtomicBool::new(false));
         (
-            super::super::stream::AnyTlsStream::new(1, session, chunks, done),
+            super::super::stream::AnyTlsStream::new(1, session, chunks, done, Default::default()),
             queue,
             sender,
         )
@@ -472,7 +533,11 @@ mod tests {
         let start = buffer.as_slice().as_ptr();
         assert_eq!(write_buffer(&mut stream, &mut buffer).await.unwrap(), 100);
         assert!(buffer.is_empty());
-        let Some(Out::Owned(owned)) = queue.recv().await else {
+        let Some(Out::Owned {
+            frame: owned,
+            continued: false,
+        }) = queue.recv().await
+        else {
             panic!("expected the relay's buffer");
         };
         assert_eq!(owned.as_slice(), frame(CMD_PSH, 1, &payload));
@@ -527,6 +592,120 @@ mod tests {
         assert!(matches!(queue.recv().await, Some(Out::Data(_))));
         assert_eq!(write_buffer(&mut stream, &mut buffer).await.unwrap(), 100);
         assert_eq!(sender.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_idle_owned_write_uses_the_slot_and_queues_only_its_unwritten_tail() {
+        use concord_common::Stream;
+        use std::task::Waker;
+
+        let (near, mut far) = tokio::io::duplex(16);
+        let pool = Pool::new(false, 0, Tasks::default());
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+        let session = Session::start(Box::new(near), 1, &pool, padding, "");
+        let mut stream = session.open_stream().await.unwrap();
+        stream.write_all(b"start").await.unwrap();
+        assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
+        assert_eq!(read_frame(&mut far).await.0, CMD_SYN);
+        assert_eq!(read_frame(&mut far).await.2, b"start");
+
+        for (payload, shared) in [(b"start".as_slice(), false), (b"next", true)] {
+            let mut frame = relay_buffer(HEADER, payload);
+            assert_eq!(
+                write_buffer(&mut stream, &mut frame).await.unwrap(),
+                payload.len()
+            );
+            assert_eq!(session.out.capacity(), 0);
+            assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, payload.to_vec()));
+            assert_eq!(lock(&session.writer).is_some(), shared);
+        }
+        let mut input = [0; 1];
+        let mut read = tokio::io::ReadBuf::new(&mut input);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut stream), &mut cx, &mut read)
+                .is_pending()
+        );
+
+        let mut short = relay_buffer(HEADER, b"a");
+        assert_eq!(write_buffer(&mut stream, &mut short).await.unwrap(), 1);
+        assert_eq!(session.out.capacity(), OUT_QUEUE);
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"a".to_vec()));
+
+        let payload = [0x3c; 42];
+        let mut long = relay_buffer(HEADER, &payload);
+        assert_eq!(
+            write_buffer(&mut stream, &mut long).await.unwrap(),
+            payload.len()
+        );
+        assert_eq!(session.out.capacity(), 0);
+        let mut next = relay_buffer(HEADER, b"next");
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stream.poll_write_buffer(&mut cx, &mut next).is_pending());
+        assert_eq!(next.as_slice(), b"next");
+
+        let (sent, (first, second)) = tokio::join!(write_buffer(&mut stream, &mut next), async {
+            (read_frame(&mut far).await, read_frame(&mut far).await)
+        });
+        assert_eq!(sent.unwrap(), 4);
+        assert_eq!(first, (CMD_PSH, 1, payload.to_vec()));
+        assert_eq!(second, (CMD_PSH, 1, b"next".to_vec()));
+
+        far.write_all(&frame(CMD_PSH, 1, b"r")).await.unwrap();
+        stream.read_exact(&mut input).await.unwrap();
+        assert_eq!(input, *b"r");
+        let mut reply = relay_buffer(HEADER, b"reply");
+        assert_eq!(write_buffer(&mut stream, &mut reply).await.unwrap(), 5);
+        assert_eq!(session.out.capacity(), 0);
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"reply".to_vec()));
+        assert!(lock(&session.writer).is_none());
+        let mut resume = relay_buffer(HEADER, b"resume");
+        assert_eq!(write_buffer(&mut stream, &mut resume).await.unwrap(), 6);
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"resume".to_vec()));
+        assert!(lock(&session.writer).is_some());
+
+        let mut final_frame = relay_buffer(HEADER, &payload);
+        assert_eq!(
+            write_buffer(&mut stream, &mut final_frame).await.unwrap(),
+            payload.len()
+        );
+        drop(stream);
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, payload.to_vec()));
+        assert_eq!(read_frame(&mut far).await, (CMD_FIN, 1, Vec::new()));
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn the_writer_finishes_an_accepted_frame_whose_flush_was_pending() {
+        use std::task::Waker;
+        use tokio::io::BufWriter;
+
+        let (near, mut far) = tokio::io::duplex(3);
+        let mut writer = FrameWriter {
+            sink: Box::new(BufWriter::with_capacity(64, near)),
+            framer: Framer {
+                buffering: false,
+                buffer: Vec::new(),
+                padding_on: false,
+                counter: 0,
+                padding: Arc::new(ArcSwap::from_pointee(Padding::default_scheme())),
+            },
+        };
+        let mut frame = relay_buffer(0, b"complete");
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(!writer.try_owned(&mut cx, &mut frame).unwrap());
+        assert!(frame.is_empty());
+        let mut received = [0; 8];
+        let (sent, read) = tokio::join!(
+            writer.send(Out::Owned {
+                frame,
+                continued: true
+            }),
+            far.read_exact(&mut received)
+        );
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(&received, b"complete");
     }
 
     async fn wire_frames(scheme: &str, writes: &[(bool, Vec<u8>)]) -> Vec<(u8, u32, Vec<u8>)> {
@@ -620,6 +799,57 @@ mod tests {
         assert_eq!(pool.take_idle().map(|idle| idle.seq), Some(1));
     }
 
+    async fn read_buffer(
+        stream: &mut super::super::stream::AnyTlsStream,
+        options: ReadBufferOptions,
+    ) -> StreamBuffer {
+        use concord_common::Stream;
+
+        poll_fn(|cx| stream.poll_read_buffer(cx, options))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_data_frame_reaches_the_relay_in_the_buffer_it_was_read_into() {
+        use concord_common::Stream;
+        use concord_common::stream_buffer::BufferRequirements;
+        use std::task::Waker;
+
+        let (near, mut far) = tokio::io::duplex(1 << 17);
+        let pool = Pool::new(false, 0, Tasks::default());
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+        let session = Session::start(Box::new(near), 1, &pool, padding, "");
+        let mut stream = session.open_stream().await.unwrap();
+        let early: Vec<u8> = (0..MAX_FRAME).map(|i| i.to_le_bytes()[1]).collect();
+        far.write_all(&frame(CMD_PSH, 1, &early)).await.unwrap();
+        let writer = BufferRequirements {
+            front: 16,
+            rear: 4,
+            ..Default::default()
+        };
+        let options = ReadBufferOptions::for_copy(stream.read_requirements(), writer).unwrap();
+
+        let mut copied = vec![0];
+        stream.read_exact(&mut copied).await.unwrap();
+        while copied.len() < early.len() {
+            let buffer = read_buffer(&mut stream, options).await;
+            assert!(buffer.len() < MAX_FRAME);
+            assert!(options.fits(&buffer));
+            copied.extend_from_slice(buffer.as_slice());
+        }
+        assert_eq!(copied, early);
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stream.poll_read_buffer(&mut cx, options).is_pending());
+        let late: Vec<u8> = early.iter().rev().copied().collect();
+        far.write_all(&frame(CMD_PSH, 1, &late)).await.unwrap();
+        let handed = read_buffer(&mut stream, options).await;
+        assert_eq!(handed.as_slice(), late);
+        assert_eq!((handed.headroom(), handed.tailroom()), (16, 4));
+        session.close();
+    }
+
     #[tokio::test]
     async fn large_stream_writes_preserve_payload_across_frame_boundaries() {
         for size in [
@@ -702,7 +932,12 @@ mod tests {
             .await
             .unwrap();
         let err = stream.read(&mut [0u8; 4]).await.unwrap_err();
-        assert!(err.to_string().contains("remote: dial failed"));
+        assert_eq!(err.to_string(), "remote: dial failed");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(matches!(
+            concord_common::CoreError::of(&err),
+            Some(concord_common::CoreError::TargetRefused(_))
+        ));
     }
 
     #[tokio::test]

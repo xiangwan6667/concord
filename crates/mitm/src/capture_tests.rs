@@ -3,36 +3,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::exchange_query::{ContentKind, ExchangeQuery, StatusClass};
 use concord_common::sync::lock;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::capture::{Action, ExchangeSummary};
+use concord_config::mitm::MitmDef;
+
+use crate::capture::{Action, AnsweredBy, ExchangeSummary};
 use crate::limits::PRESSURE_NO_BODIES;
 use crate::script::testkit::{FakeRuntime, sync_program};
 use crate::script::{ScriptProgram, ScriptResponse, ScriptResult, ScriptRuntime};
 use crate::testing::{
-    Client, Handler, Reply, Rig, Service, TestServer, Wire, flow, offer_on, rig_for, start_server,
-    start_service,
+    Client, Handler, Reply, Rig, Service, TEST_APP, TestServer, Wire, echo, flow, header_value,
+    offer_on, rig_for, start_server, start_service,
 };
-
-fn echo() -> Handler {
-    Arc::new(|seen| {
-        let added = seen
-            .headers
-            .get("x-added")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        Reply::ok(&format!(
-            "{}|{}|{added}|{}",
-            seen.host,
-            seen.path,
-            String::from_utf8_lossy(&seen.body)
-        ))
-        .with("X-Upstream", "yes")
-    })
-}
 
 fn capture(rig: &Rig, section: serde_json::Value) {
     let errors = rig.config(section);
@@ -56,19 +42,16 @@ async fn settled(rig: &Rig, connection: &str, count: usize) -> Vec<ExchangeSumma
 }
 
 fn header(list: Option<&crate::script::HeaderList>, name: &str) -> String {
-    list.and_then(|list| {
-        list.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .and_then(|(_, values)| values.first().cloned())
-    })
-    .unwrap_or_default()
+    list.map(|list| header_value(list, name))
+        .unwrap_or_default()
 }
 
-fn action(kind: &str, phase: &str, detail: &str) -> Action {
+fn action(kind: &'static str, phase: &str, detail: &str) -> Action {
     Action {
-        kind: kind.into(),
+        kind,
         phase: phase.into(),
         detail: detail.into(),
+        module: String::new(),
     }
 }
 
@@ -138,9 +121,11 @@ async fn exchanges_are_filed_under_the_connection_they_went_out_on() {
         rewritten
             .actions
             .contains(&action("url-rewrite", "", "header"))
-            && rewritten
-                .actions
-                .contains(&action("header-rewrite", "request", "")),
+            && rewritten.actions.contains(&action(
+                "header-rewrite",
+                "request",
+                "header-add X-Added yes"
+            )),
         "{:?}",
         rewritten.actions
     );
@@ -177,6 +162,58 @@ async fn exchanges_are_filed_under_the_connection_they_went_out_on() {
 }
 
 #[tokio::test]
+async fn the_capture_across_connections_names_the_app_and_connection_of_each_exchange() {
+    let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
+    capture(
+        &rig,
+        json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "url-rewrite": [r"^https://example\.test/ad _ reject-img"],
+        }),
+    );
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    client.get("/ad").await;
+    client.get("/page").await;
+    settled(&rig, "conn-1", 1).await;
+
+    let answer = rig.mitm.query(&ExchangeQuery::default());
+    let summary = |summary: &ExchangeSummary| {
+        (
+            summary.path.clone(),
+            summary.host.clone(),
+            summary.rewritten,
+            summary.app.as_ref().map(|app| app.process.clone()),
+        )
+    };
+    let app = Some(TEST_APP.to_string());
+    assert_eq!(
+        answer.exchanges.iter().map(summary).collect::<Vec<_>>(),
+        [
+            ("/page".into(), "example.test".into(), false, app.clone()),
+            ("/ad".into(), "example.test".into(), true, app),
+        ]
+    );
+    let (page, ad) = (&answer.exchanges[0], &answer.exchanges[1]);
+    assert_eq!(page.connection_id, Some(1));
+    assert!(
+        ad.connection_id.is_some_and(|id| id != 1),
+        "the rejected request is listed on a closed connection of its own: {:?}",
+        ad.connection_id
+    );
+    assert_eq!(
+        [(page.kind, page.status_class), (ad.kind, ad.status_class)],
+        [
+            (ContentKind::Other, StatusClass::Success),
+            (ContentKind::Image, StatusClass::Success)
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_request_answered_in_place_is_listed_as_a_connection() {
     let server = start_server(true, &["http/1.1"], echo()).await;
     let mut runtime = FakeRuntime::default();
@@ -186,6 +223,7 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
                 status: 203,
                 header: Default::default(),
                 body: None,
+                trailers: None,
             }),
             ..ScriptResult::default()
         })
@@ -221,13 +259,13 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
         }),
     );
     let want = [
-        ("/ad", "REJECT"),
-        ("/moved", "REDIRECT"),
-        ("/local", "MAP-LOCAL"),
-        ("/answer", "SCRIPT"),
-        ("/abort", "SCRIPT"),
+        ("/ad", "REJECT", AnsweredBy::Reject, "url-rewrite"),
+        ("/moved", "REDIRECT", AnsweredBy::Redirect, "url-rewrite"),
+        ("/local", "MAP-LOCAL", AnsweredBy::MapLocal, "map-local"),
+        ("/answer", "SCRIPT", AnsweredBy::Script, "script"),
+        ("/abort", "SCRIPT", AnsweredBy::Script, "script"),
     ];
-    for (path, _) in want {
+    for (path, ..) in want {
         let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
             .await
             .unwrap();
@@ -242,10 +280,15 @@ async fn a_request_answered_in_place_is_listed_as_a_connection() {
         let list = rig.mitm.exchanges(id).exchanges;
         assert_eq!(list.len(), 1, "{id} holds {list:?}");
         let path = list[0].url.trim_start_matches("https://example.test");
-        let expected = want.iter().find(|(p, _)| *p == path).unwrap().1;
+        let (_, expected, answer, kind) = want.iter().find(|(p, ..)| *p == path).unwrap();
         assert_eq!(
             (host.as_str(), chain.as_slice()),
             ("example.test", &[expected.to_string()][..]),
+            "{path}"
+        );
+        assert_eq!(
+            (list[0].answer, list[0].action_kinds.as_slice()),
+            (Some(*answer), &[*kind][..]),
             "{path}"
         );
     }
@@ -624,4 +667,64 @@ async fn bodies_count_against_the_byte_limit() {
     settled(&rig, "conn-1", 1).await;
     client.get("/large").await;
     crate::testing::eventually(|| rig.mitm.exchanges("conn-1").exchanges.is_empty()).await;
+}
+
+#[tokio::test]
+async fn each_action_names_its_line_and_the_module_it_came_from() {
+    let (_server, rig) = tls_rig(echo(), &["http/1.1"]).await;
+    let section = |value| MitmDef::read(&serde_json::from_value(value).unwrap());
+    let mut def = section(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "header-rewrite": [r"http-request ^https://example\.test header-add X-Added yes"],
+        "body-rewrite": [r"http-response ^https://example\.test/new yes YES"],
+    }));
+    let mut module = section(json!({
+        "url-rewrite": [r"^https://example\.test/old/(.*) https://example.test/new/$1"],
+        "header-rewrite": [
+            r"http-request ^https://example\.test header-add X-Sample 1",
+            r"http-request ^https://example\.test header-del X-Sample-Too",
+        ],
+        "body-rewrite": [r"http-response-jq ^https://example\.test/new '.a'"],
+    }));
+    module.mark_origin(&Arc::from("Sample"));
+    def.url_rewrite.append(&mut module.url_rewrite);
+    def.header_rewrite.append(&mut module.header_rewrite);
+    def.body_rewrite.append(&mut module.body_rewrite);
+    assert!(
+        rig.mitm
+            .apply_section(Some(def), concord_common::Tasks::default())
+            .is_empty()
+    );
+    rig.mitm.set_capture(true);
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get("/old/x").await.text(),
+        "example.test|/new/x|YES|"
+    );
+
+    let exchanges = settled(&rig, "conn-1", 1).await;
+    let actions = rig.mitm.exchange(exchanges[0].id).unwrap().actions;
+    let from = |kind: &'static str, phase: &str, detail: &str, module: &str| Action {
+        module: module.into(),
+        ..action(kind, phase, detail)
+    };
+    assert_eq!(
+        actions,
+        [
+            from("header-rewrite", "request", "header-add X-Added yes", ""),
+            from(
+                "header-rewrite",
+                "request",
+                "header-add X-Sample 1",
+                "Sample"
+            ),
+            from("url-rewrite", "", "header", "Sample"),
+            from("body-rewrite", "response", "yes YES", ""),
+            from("body-rewrite", "response", "jq .a", "Sample"),
+        ]
+    );
 }

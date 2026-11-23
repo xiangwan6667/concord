@@ -7,6 +7,8 @@ mod error;
 mod fake_ip_store;
 mod faults;
 mod lan;
+#[cfg(feature = "mitm")]
+pub mod mitm_types;
 mod ntp;
 pub mod ops;
 pub mod probe;
@@ -14,14 +16,15 @@ mod probe_env;
 mod proxy_tasks;
 mod resources;
 mod route;
+mod trust;
 mod tun;
 mod views;
 
 pub use concord_config::general::ControllerCors;
-pub use concord_dns::{QueryView, QuestionView, RecordView};
+pub use concord_dns::{QueryError, QueryView, QuestionView, RecordView};
 pub use concord_group::{
     DelayRecord, GroupView, HealthSnapshot, NodeStateView, NodeView, ProxyView, ProxyViews,
-    StatusRanges, UrlHealth,
+    SelectError, StatusRanges, UrlHealth,
 };
 pub use concord_platform::{HomeDir, local_utc_offset};
 pub use engine::{
@@ -29,7 +32,7 @@ pub use engine::{
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
-pub use probe::RouteHit;
+pub use probe::{OutboundIpResult, RouteHit, ServiceItem};
 pub use route::RouteCounters;
 pub use tun::TunStartError;
 #[cfg(unix)]

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
@@ -61,7 +61,6 @@ impl PoolState {
 pub(crate) struct TxPool {
     state: Mutex<PoolState>,
     driver: AtomicWaker,
-    pub oversize: AtomicU64,
     pub checksum: L4Checksum,
     pub segment_limit: AtomicUsize,
     slots: usize,
@@ -85,7 +84,6 @@ impl TxPool {
                 closed: false,
             }),
             driver: AtomicWaker::new(),
-            oversize: AtomicU64::new(0),
             checksum: L4Checksum::Full,
             segment_limit: AtomicUsize::new(0),
             slots,
@@ -167,13 +165,13 @@ impl TxPool {
         self.driver.wake();
     }
 
-    /// Moves up to `most` free slots into `into`, leaving `keep` free, under one lock.
-    pub fn take_up_to(&self, into: &mut Vec<Slot>, most: usize, keep: usize) -> usize {
+    /// Moves up to `most` free slots into `into` under one lock.
+    pub fn take_up_to(&self, into: &mut Vec<Slot>, most: usize) -> usize {
         let mut state = self.lock();
         if state.closed {
             return 0;
         }
-        let count = state.free.len().saturating_sub(keep).min(most);
+        let count = state.free.len().min(most);
         let at = state.free.len() - count;
         into.extend(state.free.drain(at..));
         count
@@ -241,10 +239,6 @@ impl TxPool {
         let waiters = std::mem::take(&mut state.waiters);
         drop(state);
         waiters.into_iter().for_each(|waiter| waiter.waker.wake());
-    }
-
-    pub fn note_oversize(&self) {
-        self.oversize.fetch_add(1, Ordering::Relaxed);
     }
 }
 

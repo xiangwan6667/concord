@@ -16,9 +16,12 @@ mod control;
 mod core;
 mod env;
 mod gost;
+#[cfg(target_os = "linux")]
+mod groupfault;
 mod isolate;
 mod load;
 mod masque;
+mod mitm;
 mod netstat;
 mod origin;
 mod plan;
@@ -64,6 +67,12 @@ enum Command {
     },
     #[command(about = "Measure a tier.")]
     Run(Box<RunArgs>),
+    #[cfg(target_os = "linux")]
+    #[command(
+        name = "group-faults",
+        about = "Linux, as root: a proxy group of four nodes under an injected fault; see `list` for the scenarios."
+    )]
+    GroupFaults(Box<groupfault::GroupFaultArgs>),
     #[command(about = "Compare two results.json files and fail on a significant regression.")]
     Compare(CompareArgs),
     #[command(about = "Print the cases, workloads and tiers.")]
@@ -126,6 +135,14 @@ struct RunArgs {
     #[arg(help = "Connections each tcp-crr window opens, in place of the tier's count.")]
     #[arg(long)]
     crr_conns: Option<usize>,
+    #[arg(help = "Non-matching rules in the mitm-route and mitm-rewrite cases.")]
+    #[arg(long)]
+    mitm_rules: Option<usize>,
+    #[arg(
+        help = "Bytes of each remote file a mitm-modules module reads from the origin; 0 leaves them to fail. Default 16384."
+    )]
+    #[arg(long)]
+    mitm_resource_bytes: Option<usize>,
     #[arg(
         help = "Linux: `core=0-1,server=2-3,origin=4,client=5-7`, or `off`. By default the CPUs this process may use are split between the four."
     )]
@@ -151,6 +168,11 @@ struct RunArgs {
     #[arg(long, default_value_t = 1500)]
     tun_mtu: u32,
     #[arg(
+        help = "With --tun, the `tun.congestion-controller` the Concord cores run (cubic, reno, bbr); the sing-box cores keep their default."
+    )]
+    #[arg(long, default_value = "")]
+    tun_congestion: String,
+    #[arg(
         help = "Start every core afresh for each round of the workloads that otherwise share one core process per case (tcp, udp), so the interval covers process starts. Each new process gets its own warmup trial."
     )]
     #[arg(long)]
@@ -171,7 +193,7 @@ struct RunArgs {
     #[arg(long)]
     background: Option<String>,
     #[arg(
-        help = "Linux: run an idle-priority busy loop on every CPU for the whole run, so no CPU sleeps between bursts of work. A control for a VM, where a lightly loaded run is charged for that sleep; report it beside the plain run."
+        help = "Linux, macOS and Windows: run a lowest-priority busy loop on every CPU for the whole run, so no CPU sleeps between bursts of work. A control for a VM, where a lightly loaded run is charged for that sleep; report it beside the plain run. On macOS, which has no idle priority, use it only with a rate cap: a full-rate run loses CPU to the loops."
     )]
     #[arg(long)]
     keep_awake: bool,
@@ -226,6 +248,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run(*args),
+        #[cfg(target_os = "linux")]
+        Command::GroupFaults(args) => groupfault::run(*args),
         Command::MasqueServer { listen } => masque::serve(listen),
         Command::Compare(args) => compare(args),
         Command::List => {
@@ -262,6 +286,13 @@ fn list() {
     println!("workloads:");
     for w in Workload::ALL {
         println!("  {:<14} {}", w.name(), w.about());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        println!("group-faults scenarios (`concord-bench group-faults --scenario NAME`):");
+        for s in groupfault::SCENARIOS {
+            println!("  {:<14} {}", s.name, s.about);
+        }
     }
     for tier in [Tier::Quick, Tier::Full] {
         let plan = Plan::tier(tier);
@@ -429,9 +460,16 @@ fn run(args: RunArgs) -> Result<bool, String> {
         }
         plan.crr_conns = count;
     }
+    if let Some(count) = args.mitm_rules {
+        plan.mitm_rules = count;
+    }
+    if let Some(bytes) = args.mitm_resource_bytes {
+        plan.mitm_resource_bytes = bytes;
+    }
     plan.tun = args.tun;
     plan.tun_stack = args.tun_stack.clone();
     plan.tun_mtu = args.tun_mtu;
+    plan.tun_congestion = args.tun_congestion.clone();
     plan.fresh_cores = args.fresh_cores;
     if args.count_syscalls {
         syscalls::enable()?;
@@ -516,7 +554,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
             !matches!(
                 c.name,
                 "direct" | "rematch" | "hysteria-brutal" | "masque-l4"
-            )
+            ) && !cases::is_mitm(*c)
         });
     let mihomo = match mihomo {
         Some(m) => m,

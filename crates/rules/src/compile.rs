@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use concord_common::{InboundKind, Network};
 use concord_config::filter::{Matcher, compile_pattern};
+use concord_config::mitm::regex_source;
 use concord_config::rule::{Cond, NetworkKind, RuleDef, RuleLines, parse_rule};
 use indexmap::IndexMap;
 
@@ -12,17 +13,20 @@ use crate::eval::{GeoIpSource, Node, PortKind, ProcessMode, inbound_bit};
 use crate::geo::{GeoError, GeoFile};
 use crate::kind::RuleKind;
 use crate::payload::rule_payload;
-use crate::prog::{HostMatch, Op, Prog};
+use crate::prog::{Op, Prog, host_match};
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
-use crate::ruleset::GeoFault;
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{DomainItem, DomainRun, IpRun};
 use crate::table::TableBuilder;
 use crate::text::go_lower;
 
+mod classical;
+
+pub(crate) use classical::compile_classical;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
-    Domain,
+    Domain(bool),
     Ip { src: bool, resolves: bool },
     Other,
 }
@@ -33,7 +37,7 @@ fn class_of(def: &RuleDef) -> Class {
         | Cond::DomainSuffix(_)
         | Cond::DomainKeyword(_)
         | Cond::DomainWildcard(_)
-        | Cond::DomainRegex(_) => Class::Domain,
+        | Cond::DomainRegex(_) => Class::Domain(def.extended),
         Cond::IpCidr(_) | Cond::IpCidr6(_) => Class::Ip {
             src: def.src,
             resolves: !def.no_resolve && !def.src,
@@ -82,6 +86,7 @@ struct Cx<'e> {
     rule_sets: Vec<(Arc<RuleSetHandle>, bool, bool)>,
     check_targets: bool,
     deferred_geo: Vec<GeoFile>,
+    scripts: Vec<Box<str>>,
 }
 
 impl<'e> Cx<'e> {
@@ -96,6 +101,7 @@ impl<'e> Cx<'e> {
             rule_sets: Vec::new(),
             check_targets,
             deferred_geo: Vec::new(),
+            scripts: Vec::new(),
         }
     }
 
@@ -162,6 +168,7 @@ fn compile_from<D: Borrow<RuleDef>>(
         rule_sets: cx.rule_sets.into_boxed_slice(),
         demands: cx.demands,
         deferred_geo: cx.deferred_geo.into_boxed_slice(),
+        scripts: cx.scripts.into_boxed_slice(),
     })
 }
 
@@ -266,7 +273,7 @@ impl ListBuilder {
         let idx = index as u32;
         if let Some(how) = host_match(def, self.table.payload(idx)) {
             cx.demands.domain = true;
-            self.ops.push(Op::Host { idx, how });
+            self.ops.push(Op::host(idx, how, def.extended));
             return Ok(());
         }
         let loc = Loc {
@@ -274,7 +281,8 @@ impl ListBuilder {
             index,
             line: &def.text,
         };
-        self.nodes.push(node_for_def(cx, def, &loc)?);
+        self.nodes
+            .push(Node::extended(node_for_def(cx, def, &loc)?, def.extended));
         self.ops.push(Op::Leaf {
             idx,
             node: self.nodes.len() as u32 - 1,
@@ -297,10 +305,10 @@ impl ListBuilder {
             return Ok(());
         }
         match run.class {
-            Class::Domain => {
+            Class::Domain(extended) => {
                 cx.demands.domain = true;
-                self.domain_runs
-                    .push(DomainRun::build(start, end, run.domains, &self.table));
+                let built = DomainRun::build(start, end, extended, run.domains, &self.table);
+                self.domain_runs.push(built);
                 self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
             }
             Class::Ip { src, resolves } => {
@@ -364,24 +372,6 @@ fn compile_list<D: Borrow<RuleDef>>(
         domain_runs: list.domain_runs.into_boxed_slice(),
         ip_runs: list.ip_runs.into_boxed_slice(),
     })
-}
-
-/// How to match a lone domain rule from its payload alone. The payload shows the rule
-/// to the user, so it only stands in for the condition when the two agree.
-fn host_match(def: &RuleDef, payload: Option<&str>) -> Option<HostMatch> {
-    let (how, pattern) = match &def.cond {
-        Cond::Domain(pattern) => (HostMatch::Exact, pattern),
-        Cond::DomainSuffix(pattern) => (HostMatch::Suffix, pattern),
-        Cond::DomainKeyword(pattern) => (HostMatch::Keyword, pattern),
-        _ => return None,
-    };
-    let payload = payload?;
-    let same = if pattern.is_ascii() {
-        payload.eq_ignore_ascii_case(pattern)
-    } else {
-        payload == pattern.to_lowercase()
-    };
-    same.then_some(how)
 }
 
 /// mihomo runs a top-level `SUB-RULE` aimed at a proxy as a rule that never matches.
@@ -477,6 +467,33 @@ fn ip_view(cx: &mut Cx<'_>, src: bool, resolves: bool) {
         cx.demands.ip = true;
         cx.demands.resolve_ip |= resolves;
     }
+}
+
+fn wildcard(pattern: &str) -> ProcessMode {
+    ProcessMode::Wildcard(go_lower(pattern).into_bytes().into())
+}
+
+/// A rule set holds no `SCRIPT`; each script gets one index however many rules name it.
+fn script(
+    cx: &mut Cx<'_>,
+    name: &str,
+    resolves: bool,
+    loc: &Loc<'_>,
+) -> Result<Node, CompileError> {
+    if !cx.check_targets {
+        return Err(loc.invalid("unsupported rule type on classical rule-set: SCRIPT"));
+    }
+    let id = match cx.scripts.iter().position(|known| **known == *name) {
+        Some(id) => id,
+        None => {
+            cx.scripts.push(name.into());
+            cx.scripts.len() - 1
+        }
+    };
+    Ok(Node::Script {
+        id: id as u32,
+        resolves,
+    })
 }
 
 fn node_for_cond(
@@ -586,16 +603,8 @@ fn node_for_cond(
         Cond::ProcessPathRegex(p) => {
             process(cx, false, ProcessMode::Regex(Box::new(regex(p, loc)?)))
         }
-        Cond::ProcessNameWildcard(p) => process(
-            cx,
-            true,
-            ProcessMode::Wildcard(go_lower(p).into_bytes().into()),
-        ),
-        Cond::ProcessPathWildcard(p) => process(
-            cx,
-            false,
-            ProcessMode::Wildcard(go_lower(p).into_bytes().into()),
-        ),
+        Cond::ProcessNameWildcard(p) => process(cx, true, wildcard(p)),
+        Cond::ProcessPathWildcard(p) => process(cx, false, wildcard(p)),
         Cond::Network(NetworkKind::Tcp) => Node::Network(Network::Tcp),
         Cond::Network(NetworkKind::Udp) => Node::Network(Network::Udp),
         Cond::Uid(ranges) => {
@@ -607,6 +616,16 @@ fn node_for_cond(
         Cond::InName(items) => Node::InName(items.iter().map(|i| i.as_str().into()).collect()),
         Cond::RematchName(items) => {
             Node::RematchName(items.iter().map(|i| i.as_str().into()).collect())
+        }
+        Cond::UrlRegex(pattern) => {
+            cx.demands.http = true;
+            let regex = fancy_regex::Regex::new(&regex_source(pattern))
+                .map_err(|err| loc.invalid(err.to_string()))?;
+            Node::Url(Box::new(regex))
+        }
+        Cond::UserAgent(pattern) => {
+            cx.demands.http = true;
+            Node::UserAgent(pattern.as_bytes().into())
         }
         Cond::And(children) => Node::And(children_of(cx, children, loc)?),
         Cond::Or(children) => Node::Or(children_of(cx, children, loc)?),
@@ -642,6 +661,10 @@ fn node_for_cond(
         Cond::SubRule(_) => {
             return Err(loc.invalid("unsupported rule type [SUB-RULE] on logic rule"));
         }
+        Cond::Script {
+            name,
+            requires_resolve: wants,
+        } => script(cx, name, *wants, loc)?,
     })
 }
 
@@ -694,111 +717,4 @@ fn in_type_mask(items: &[String]) -> u8 {
         }
     }
     mask
-}
-
-pub(crate) struct Classical {
-    pub(crate) prog: Prog,
-    pub(crate) demands: Demands,
-    pub(crate) count: usize,
-    pub(crate) warnings: Vec<String>,
-    pub(crate) geo_faults: Vec<GeoFault>,
-}
-
-const COMMA_IN_PAYLOAD: &[&str] = &[
-    "NOT",
-    "OR",
-    "AND",
-    "SUB-RULE",
-    "DOMAIN-REGEX",
-    "PROCESS-NAME-REGEX",
-    "PROCESS-PATH-REGEX",
-];
-
-fn classical_rule(entry: &str) -> Result<RuleDef, String> {
-    let items: Vec<&str> = entry
-        .split(',')
-        .map(|part| part.trim_matches(' '))
-        .collect();
-    let kind = items.first().copied().unwrap_or_default().to_uppercase();
-    if matches!(kind.as_str(), "MATCH" | "RULE-SET" | "SUB-RULE") {
-        return Err(format!(
-            "unsupported rule type on classical rule-set: {kind}"
-        ));
-    }
-    let with_target = if COMMA_IN_PAYLOAD.contains(&kind.as_str()) {
-        format!("{entry},DIRECT")
-    } else {
-        let payload = items.get(1).copied().unwrap_or_default();
-        if payload.is_empty() {
-            return Err(format!("missing subsequent parameters: {kind}"));
-        }
-        let mut parts = vec![
-            items.first().copied().unwrap_or_default(),
-            payload,
-            "DIRECT",
-        ];
-        parts.extend(items.iter().skip(2));
-        parts.join(",")
-    };
-    parse_rule(&with_target).map_err(|err| err.message)
-}
-
-pub(crate) fn compile_classical(entries: &[String], env: &CompileEnv) -> Classical {
-    let mut cx = Cx::new(env, false);
-    let mut warnings = Vec::new();
-    let mut geo_faults = Vec::new();
-    let mut defs = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let def = match classical_rule(entry) {
-            Ok(def) => def,
-            Err(message) => {
-                warnings.push(format!("parse classical rule [{entry}] error: {message}"));
-                continue;
-            }
-        };
-        let probe = matches!(
-            def.cond,
-            Cond::GeoSite(_)
-                | Cond::GeoIp(_)
-                | Cond::SrcGeoIp(_)
-                | Cond::IpAsn(_)
-                | Cond::SrcIpAsn(_)
-                | Cond::And(_)
-                | Cond::Or(_)
-                | Cond::Not(_)
-        );
-        if probe {
-            let loc = Loc {
-                section: "classical",
-                index: defs.len(),
-                line: entry,
-            };
-            let mut scratch = Cx::new(env, false);
-            if let Err(err) = node_for_def(&mut scratch, &def, &loc) {
-                if let Some(fault) = GeoFault::of(&err)
-                    && !geo_faults.contains(&fault)
-                {
-                    geo_faults.push(fault);
-                }
-                warnings.push(format!("parse classical rule [{entry}] error: {err}"));
-                continue;
-            }
-        }
-        defs.push(def);
-    }
-    let count = defs.len();
-    let prog = compile_list(&mut cx, defs.iter().map(Ok), "classical").unwrap_or_default();
-    for file in cx.deferred_geo {
-        let fault = GeoFault::Missing(file);
-        if !geo_faults.contains(&fault) {
-            geo_faults.push(fault);
-        }
-    }
-    Classical {
-        prog,
-        demands: cx.demands,
-        count,
-        warnings,
-        geo_faults,
-    }
 }

@@ -5,14 +5,15 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::packet::{PacketBuf, PacketSession};
+use concord_common::query_trail::traced;
 use concord_common::stream::PeekedStream;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::{
-    Address, BoxRead, BoxStream, BoxWrite, ConnRecord, DialCx, FlowMeta, InboundInfo, InboundKind,
-    Initiator, Network, Stream,
+    Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnFailure, ConnRecord, ConnStep, DialCx,
+    EndReason, FlowMeta, InboundInfo, InboundKind, Initiator, Network, Stream,
 };
 use concord_group::Touch;
-use concord_net::{Meter, relay};
+use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::WaitForCancellationFutureOwned;
@@ -21,9 +22,10 @@ use crate::flow::{FlowState, pre_handle};
 use crate::intercept::Offer;
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, Runtime};
+use crate::smart::{self, SmartMeter, flow_end};
 use crate::table::{Registration, Tracked};
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// mihomo peeks the client this long after accepting, while it routes and dials.
 const FIRST_BYTES_WINDOW: Duration = Duration::from_millis(200);
 const FIRST_BYTES_MAX: usize = 4 * 1024;
@@ -40,12 +42,84 @@ impl Meter for TrackedMeter<'_> {
     }
 }
 
-pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, mut stream: BoxStream) {
+pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream) {
     let accepted = Instant::now();
+    let closing = inner.table.closing();
     let closes = inner.table.closes();
     let Some(runtime) = inner.runtime_for(meta.inbound.kind) else {
         return;
     };
+    let Some(Some(SetUp {
+        flow,
+        stream,
+        head,
+        remote,
+        decision,
+    })) = closing
+        .run_until_cancelled(set_up(&inner, &runtime, meta, stream, accepted))
+        .await
+    else {
+        return;
+    };
+    let live = inner.live();
+    tracing::info!("{}", decision.match_text(&flow, &live));
+
+    let Some(registration) = inner
+        .table
+        .register_since(record_of(&flow, &decision, &remote), closes)
+    else {
+        return;
+    };
+    let tracked = registration.tracked();
+    let tap = smart::tap(&runtime, &flow, &decision, &head);
+    let local: BoxStream = if head.is_empty() {
+        stream
+    } else {
+        Box::new(PeekedStream::new(head, stream))
+    };
+    let cancel = tracked.record.cancel.clone();
+    let outcome = match tap {
+        Some(tap) => {
+            let meter = SmartMeter {
+                tracked,
+                flow: &tap,
+            };
+            let outcome = relay(local, remote, &meter, &cancel).await;
+            tap.finish(flow_end(&outcome));
+            outcome
+        }
+        None => relay(local, remote, &TrackedMeter(tracked), &cancel).await,
+    };
+    tracked.record.set_end(end_of(&outcome));
+}
+
+fn end_of(outcome: &RelayOutcome) -> ConnEnd {
+    match &outcome.end {
+        RelayEnd::Eof => ConnEnd::new(match outcome.first_finished {
+            Some(Direction::Upload) => EndReason::Local,
+            Some(Direction::Download) => EndReason::Remote,
+            None => EndReason::Finished,
+        }),
+        RelayEnd::Cancelled => ConnEnd::new(EndReason::Core),
+        RelayEnd::Error(err) => ConnEnd::of_error(err),
+    }
+}
+
+struct SetUp {
+    flow: FlowState,
+    stream: BoxStream,
+    head: Vec<u8>,
+    remote: BoxStream,
+    decision: Decision,
+}
+
+async fn set_up(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    meta: FlowMeta,
+    mut stream: BoxStream,
+    accepted: Instant,
+) -> Option<SetUp> {
     let mut flow = FlowState::new(meta);
     if !flow.valid() {
         tracing::warn!(
@@ -53,7 +127,7 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, mut stream: BoxStr
             flow.meta.src,
             flow.meta.dst
         );
-        return;
+        return None;
     }
 
     let mut pre_handle_failed = false;
@@ -79,12 +153,12 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, mut stream: BoxStr
             flow.source_detail(),
             flow.remote_text()
         );
-        return;
+        return None;
     }
 
     if let Some(slot) = inner.interceptor.load_full() {
         match slot.0.offer(&flow.intercept(), stream, head).await {
-            Offer::Taken => return,
+            Offer::Taken => return None,
             Offer::Declined {
                 stream: declined,
                 head: read,
@@ -95,35 +169,35 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, mut stream: BoxStr
         }
     }
 
-    let Ok((remote, decision)) = dial_reading_first_bytes(
-        &inner,
-        &runtime,
+    let dialed = dial_reading_first_bytes(
+        inner,
+        runtime,
         &mut flow,
         &mut stream,
         &mut head,
         accepted + FIRST_BYTES_WINDOW,
     )
-    .await
-    else {
-        return;
+    .await;
+    let (remote, decision) = match dialed {
+        Ok(dialed) => dialed,
+        Err(FailedDial {
+            error,
+            decision: Some(decision),
+        }) => {
+            inner
+                .table
+                .failed(|| failed_record(&flow, &decision, &error));
+            return None;
+        }
+        Err(_) => return None,
     };
-    let live = inner.live();
-    tracing::info!("{}", decision.match_text(&flow, &live));
-
-    let Some(registration) = inner
-        .table
-        .register_since(record_of(&flow, &decision, &remote), closes)
-    else {
-        return;
-    };
-    let tracked = registration.tracked();
-    let local: BoxStream = if head.is_empty() {
-        stream
-    } else {
-        Box::new(PeekedStream::new(head, stream))
-    };
-    let cancel = tracked.record.cancel.clone();
-    relay(local, remote, &TrackedMeter(tracked), &cancel).await;
+    Some(SetUp {
+        flow,
+        stream,
+        head,
+        remote,
+        decision,
+    })
 }
 
 /// A read the remote has no header to pair with is dropped unfinished, which loses nothing.
@@ -134,10 +208,10 @@ async fn dial_reading_first_bytes(
     stream: &mut BoxStream,
     head: &mut Vec<u8>,
     until: Instant,
-) -> io::Result<(BoxStream, Decision)> {
+) -> Result<(BoxStream, Decision), FailedDial> {
     let dialing = dial_traced(inner, runtime, flow);
     if !head.is_empty() {
-        return dialing.await.map_err(|failed| failed.error);
+        return dialing.await;
     }
     let mut dialing = pin!(dialing);
     let mut reading = pin!(read_first_bytes(stream, head, until));
@@ -145,7 +219,7 @@ async fn dial_reading_first_bytes(
     let dialed = loop {
         tokio::select! {
             biased;
-            dialed = &mut dialing => break dialed.map_err(|failed| failed.error)?,
+            dialed = &mut dialing => break dialed?,
             () = &mut reading, if !read => read = true,
         }
     };
@@ -168,6 +242,22 @@ pub(crate) struct FailedDial {
     pub decision: Option<Box<Decision>>,
 }
 
+impl FailedDial {
+    pub(crate) fn logged(flow: &FlowState, decision: Decision, error: io::Error) -> Self {
+        tracing::warn!(
+            "[{}] dial {} {} --> {} error: {error}",
+            flow.network_name(),
+            decision.dial_label(),
+            flow.source_detail(),
+            flow.remote_text()
+        );
+        FailedDial {
+            error,
+            decision: Some(Box::new(decision)),
+        }
+    }
+}
+
 impl From<io::Error> for FailedDial {
     fn from(error: io::Error) -> Self {
         FailedDial {
@@ -182,13 +272,30 @@ pub(crate) async fn dial_traced(
     runtime: &Arc<Runtime>,
     flow: &mut FlowState,
 ) -> Result<(BoxStream, Decision), FailedDial> {
+    let decision = route_traced(inner, runtime, flow).await?;
+    dial_decided(inner, runtime, flow, decision).await
+}
+
+pub(crate) async fn route_traced(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &mut FlowState,
+) -> io::Result<Decision> {
     let live = inner.live();
-    let decision = route(flow, runtime, &live, Touch::Yes)
+    route(flow, runtime, &live, Touch::Yes)
         .await
         .inspect_err(|err| {
             tracing::warn!("[Metadata] parse failed: {err}");
-        })?;
+        })
+}
 
+/// Dials what [route_traced] decided for `flow`.
+pub(crate) async fn dial_decided(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &mut FlowState,
+    decision: Decision,
+) -> Result<(BoxStream, Decision), FailedDial> {
     let mut dst = flow.remote_address();
     if let Some(host) = flow.host.clone()
         && let (Some(node), true) = runtime.dns.hosts().search(&host, false)
@@ -200,8 +307,31 @@ pub(crate) async fn dial_traced(
         dst = flow.pure_address();
     }
 
+    flow.timing.mark(ConnStep::DialStart);
+    let (dialed, queries) = traced(async {
+        if decision.smart {
+            smart::dial(inner, runtime, flow, decision, &dst).await
+        } else {
+            dial_plain(inner, runtime, flow, decision, &dst).await
+        }
+    })
+    .await;
+    flow.note_queries(queries);
+    if dialed.is_ok() {
+        flow.timing.mark(ConnStep::DialEnd);
+    }
+    dialed
+}
+
+async fn dial_plain(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &FlowState,
+    decision: Decision,
+    dst: &Address,
+) -> Result<(BoxStream, Decision), FailedDial> {
     let deadline = Instant::now() + DIAL_TIMEOUT;
-    let outcome = dial_once(inner, runtime, flow, &decision, &dst, deadline).await;
+    let outcome = dial_once(inner, runtime, flow, &decision, dst, deadline).await;
     let kind = decision.leaf.info().kind;
     match outcome {
         Ok(remote) => {
@@ -214,22 +344,12 @@ pub(crate) async fn dial_traced(
             runtime
                 .outbounds
                 .note_dial_failed(&decision.chain, kind, Network::Tcp, &err);
-            tracing::warn!(
-                "[{}] dial {} {} --> {} error: {err}",
-                flow.network_name(),
-                decision.dial_label(),
-                flow.source_detail(),
-                flow.remote_text()
-            );
-            Err(FailedDial {
-                error: err,
-                decision: Some(Box::new(decision)),
-            })
+            Err(FailedDial::logged(flow, decision, err))
         }
     }
 }
 
-async fn dial_once(
+pub(crate) async fn dial_once(
     inner: &Inner,
     runtime: &Runtime,
     flow: &FlowState,
@@ -242,8 +362,8 @@ async fn dial_once(
             .loopback
             .check_flow(flow.meta.src, flow.meta.arrived_at())?;
     }
-    let env = runtime.outbounds.env();
-    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
+    let env = runtime.env_for(flow);
+    let cx = DialCx::new(&env, Initiator::Other, Some(deadline)).with_trace(Some(&flow.timing));
     match timeout_at(deadline, decision.leaf.connect(&cx, dst)).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
@@ -263,6 +383,17 @@ pub(crate) fn record_of(
     new_record(flow, decision, destination)
 }
 
+/// A connection that never carried traffic, listed to say why its dial failed.
+pub(crate) fn failed_record(
+    flow: &FlowState,
+    decision: &Decision,
+    error: &io::Error,
+) -> Arc<ConnRecord> {
+    let record = new_record(flow, decision, server_host(&decision.leaf.info().addr));
+    let _ = record.failure.set(ConnFailure::of(error));
+    record
+}
+
 pub(crate) fn new_record(
     flow: &FlowState,
     decision: &Decision,
@@ -272,7 +403,7 @@ pub(crate) fn new_record(
         Some(rule) => (rule.type_name.clone(), rule.payload.clone()),
         None => (Arc::from(""), Arc::from("")),
     };
-    Arc::new(ConnRecord::new(
+    let mut record = ConnRecord::new(
         flow.conn_meta(remote_destination),
         decision.chain.clone(),
         decision.provider_chain.clone(),
@@ -280,7 +411,11 @@ pub(crate) fn new_record(
         payload,
         decision.leaf.info().kind.is_direct(),
         0,
-    ))
+    );
+    record.rule_index = decision.rule.as_ref().and_then(|rule| rule.index);
+    record.timing = flow.timing.clone();
+    record.dns_queries = flow.dns_queries.clone().into();
+    Arc::new(record)
 }
 
 pub(crate) fn server_host(addr: &str) -> String {
@@ -342,13 +477,15 @@ pub(crate) async fn associate_inner(
     let live = inner.live();
     let decision = route(&mut flow, &runtime, &live, Touch::Yes).await?;
     let deadline = Instant::now() + DIAL_TIMEOUT;
-    let env = runtime.outbounds.env();
-    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
+    let env = runtime.env_for(&flow);
+    let cx = DialCx::new(&env, Initiator::Other, Some(deadline)).with_trace(Some(&flow.timing));
     let hint = flow.pure_address();
+    flow.timing.mark(ConnStep::DialStart);
     let session = match timeout_at(deadline, decision.leaf.associate(&cx, &hint)).await {
         Ok(result) => result?,
         Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
     };
+    flow.timing.mark(ConnStep::DialEnd);
     let destination = server_host(&decision.leaf.info().addr);
     let record = new_record(&flow, &decision, destination);
     let registration = inner.table.register(record, 0);

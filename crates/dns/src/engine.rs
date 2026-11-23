@@ -34,6 +34,9 @@ pub struct ResolverDeps {
     pub sock_opts: SockOpts,
     pub ipv6: bool,
     pub store_fake_ip: bool,
+    /// Where the resolver's queries, connection drivers and QUIC endpoints run.
+    pub tasks: concord_common::Tasks,
+    pub scripts: Arc<dyn concord_common::scripts::ScriptHooks>,
 }
 
 pub struct Resolver {
@@ -46,6 +49,8 @@ pub struct Resolver {
     pub(crate) ipv6: AtomicBool,
     pub(crate) clients: Vec<ClientRef>,
     pub(crate) system: Arc<SystemServers>,
+    pub(crate) scripts: crate::scripted::ScriptAnswers,
+    pub(crate) dial: Arc<crate::dialer::Shared>,
 }
 
 impl Resolver {
@@ -86,11 +91,15 @@ impl Resolver {
     }
 
     pub fn find_host_by_ip(&self, ip: IpAddr) -> Option<Host> {
+        self.host_for(ip).map(|(host, _)| host)
+    }
+
+    pub fn find_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {
         self.host_for(ip)
     }
 
     pub fn insert_host_by_ip(&self, ip: IpAddr, host: &str) {
-        self.enhancer.insert_mapping(ip, host);
+        self.enhancer.insert_mapping(ip, host, None);
     }
 
     pub fn flush_fake_ip(&self) {
@@ -209,16 +218,29 @@ fn version_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "ip version error")
 }
 
-#[async_trait]
-impl HostResolver for Resolver {
-    async fn lookup(
+impl Resolver {
+    /// A view that never asks a `dns` script, for the core's own connections: a script's
+    /// requests among them would otherwise wait on a run of the script itself.
+    pub fn unscripted(self: &Arc<Self>) -> Arc<dyn HostResolver> {
+        Arc::new(Unscripted(Arc::clone(self)))
+    }
+
+    async fn lookup_with(
         &self,
         host: &str,
         version: IpVersion,
         initiator: Initiator,
+        scripted: bool,
     ) -> io::Result<LookupIps> {
         if version == IpVersion::Ipv6 && !self.ipv6.load(Ordering::Relaxed) {
             return Err(CoreError::Ipv6Disabled.into());
+        }
+        if let Some(script) = self.hosts.script_for(host).filter(|_| scripted)
+            && let Some(found) = self
+                .scripted_lookup(&script, host, version, initiator)
+                .await?
+        {
+            return Ok(found);
         }
         if let Some(ips) = self.hosts.lookup_ips(host) {
             let found = split(ips);
@@ -254,6 +276,40 @@ impl HostResolver for Resolver {
             _ => group.lookup_v4(host, initiator).await,
         }
     }
+}
+
+struct Unscripted(Arc<Resolver>);
+
+#[async_trait]
+impl HostResolver for Unscripted {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> io::Result<LookupIps> {
+        self.0.lookup_with(host, version, initiator, false).await
+    }
+
+    async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {
+        self.0.resolve_ech(host, initiator).await
+    }
+
+    fn dns_server(&self) -> Option<&dyn DnsHijack> {
+        self.0.dns_server()
+    }
+}
+
+#[async_trait]
+impl HostResolver for Resolver {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> io::Result<LookupIps> {
+        self.lookup_with(host, version, initiator, true).await
+    }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {
         let query = msg::build_query(host, RecordType::HTTPS)
@@ -274,11 +330,11 @@ impl HostResolver for Resolver {
 #[async_trait]
 impl DnsHijack for Resolver {
     async fn answer(&self, query: &[u8]) -> Option<Vec<u8>> {
-        self.handle_query_udp(query, Initiator::Other).await
+        self.handle_query_udp(query, Initiator::App).await
     }
 
     async fn answer_stream(&self, query: &[u8]) -> Option<Vec<u8>> {
-        self.handle_query(query, Initiator::Other).await
+        self.handle_query(query, Initiator::App).await
     }
 }
 

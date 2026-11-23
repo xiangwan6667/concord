@@ -20,18 +20,42 @@ assembly AES-GCM is about 150 times slower, and BoringSSL sees no AES hardware a
 browser. `BUILD_TESTING` is off because BoringSSL's benchmark feature check fails under `/W4 /WX` once `cmake-rs`
 drops `/EHsc`.
 
+## Test Scope
+
+Size every run to the change, and keep the full gate for the two cases below.
+
+- While editing, run `cargo test -p <crate>` for the crates you changed, narrowed with `--test <file>` or a test name
+  where that covers the change; never `--workspace`.
+- Before each review round, run `cargo fmt --check`, then clippy and `cargo test` with `-p` for every changed crate,
+  every crate that depends on one, and `xtask`, whose source checks hold every change. Add each `cargo xtask` check the
+  change touches: `schema --check` for config or the API, `check-layers` and `cargo deny check` for a `Cargo.toml`.
+  A crate with default features (the loop in The Full Gate lists them) also runs both with `--no-default-features`:
+  the workspace build turns those features on, so only a crate built alone shows what they gate.
+- Run the full gate only when the change touches a shared base, or in a branch's last review round; no other round
+  runs it. The shared bases are the root `Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml`, `vendor/`,
+  `crates/common`, `crates/platform` and `crates/test-support`. Most of the workspace depends on those three crates,
+  so `-p` would name it anyway.
+- Keep the last round's full gate: CI runs only on `main` and pull requests, and in a private repository only when
+  started by hand, so nothing else runs it before a branch lands.
+- Run a test that only runs on another platform (a `cfg(target_os = ...)` test, the Windows tests) on a machine of
+  that platform; on the host, run only that platform's clippy.
+
 ## The Full Gate
 
-A change is done when all of these pass. `.github/workflows/ci.yaml` runs them on Linux with `--locked`, split into
-parallel jobs, and fails if they changed a tracked file; it also runs clippy and the tests on macOS, clippy for the
-three Android ABIs FlClash ships and for Windows (the Windows job does not fail the run yet), the arm64-v8a release
-`libconcord.so` against its size budget, and the interop tests that need only mihomo or OpenSSH. Run the clippy of
-every platform whose code the change touches.
+A branch is done when all of these pass; Test Scope says which rounds run them. `.github/workflows/ci.yaml` runs
+them on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file; it also runs clippy
+and the tests on macOS, clippy for the three Android ABIs FlClash ships and for Windows (the Windows job does not fail
+the run yet), the arm64-v8a release `libconcord.so` against its size budget, and the interop tests that need only
+mihomo or OpenSSH. Run the clippy of every platform whose code the change touches.
 
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+for crate in concord-common concord-engine concord-mitm; do  # every member with default features
+  cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
+  cargo test -p "$crate" --no-default-features
+done
 cargo xtask check-layers
 cargo xtask schema --check
 cargo deny check
@@ -66,11 +90,25 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
 - `cargo xtask mihomo-keys <mihomo checkout>` rewrites `schema/mihomo-keys.json`, the keys mihomo's
   `config/config.go` decodes per section, from the reference commit it names. Rerun it when the reference moves;
   `schema::tests::every_key_mihomo_decodes_has_a_tier` then fails on each new key until it has a tier.
+- `cargo xtask public-suffix` rewrites the public suffix table in `crates/group/data/public-suffix/` from the
+  `public_suffix_list.dat` beside it; xtask's `public_suffix` test fails when the table, the list or the sha256 in
+  `VERSION` disagree. To move the list, take `public_suffix_list.dat` from a publicsuffix/list commit, record that
+  commit and the file's sha256 in `VERSION`, run the command, and pin `psl` in `Cargo.toml` to the release built
+  from the same list (its `data/rules.txt` holds the same rules) and record that version in `VERSION`:
+  `concord-group`'s `public_suffix` tests compare every rule against it. One commit, apart from code changes.
 - A change to config parsing that changes output: `CONCORD_BLESS=1 cargo test -p concord-config --test golden`
   rewrites the golden files, and the diff is reviewed like code.
-- Clippy for Android (`--target aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`) runs with `-A clippy::missing_const_for_thread_local`. On
-  that target the lint fires on two `thread_local!` statics whose initializer is already `const { … }`
-  (`crates/common/src/packet.rs:13`, `crates/common/src/stream_buffer.rs:15`); other targets do not report them.
+- The MITM module tests read the samples in `crates/config/tests/data/modules`, written for the test on reserved
+  hosts. Published third-party modules stay out of the repository in a private corpus: a directory of modules, each
+  with its `<module>.expect.json`, and a `remote.json` of `{name, url, sha256}` for the ones fetched on demand.
+  `CONCORD_MODULE_CORPUS=<dir> cargo test -p concord-config --test module_corpus` reads it as well (without the variable
+  the test reads the samples alone and says so), `cargo xtask module-corpus` fetches its `remote.json` entries into it,
+  `corpus_lookups` (`concord-mitm`, ignored) measures it, and the bench's `mitm-modules` case embeds it when it is set
+  at build time. `CONCORD_BLESS=1` rewrites the expectations of both.
+- Clippy for Android (`--target aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`) runs with
+  `-A clippy::missing_const_for_thread_local`. On those targets the lint fires on every `thread_local!` whose
+  initializer is already `const { … }`; macOS and Linux do not report it. Seen with toolchain 1.100.0: when the
+  toolchain moves, recheck whether the flag can go.
 - `#[ignore]`d tests need an external peer named by an environment variable. An interop test run without its peer
   fails rather than passing silently. mihomo's Snell listener can lose a frame when its peek deadline falls between
   the two reads of that frame, so the Snell interop cases retry TCP once. Run the ones a change touches, for example

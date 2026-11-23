@@ -8,6 +8,7 @@ members = [
     "crates/net",
     "crates/tls",
     "crates/transport",
+    "crates/quic",
     "crates/proxy",
     "crates/dns",
     "crates/group",
@@ -48,6 +49,7 @@ concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
 concord-tls = { path = "crates/tls" }
 concord-transport = { path = "crates/transport" }
+concord-quic = { path = "crates/quic" }
 concord-proxy = { path = "crates/proxy" }
 concord-dns = { path = "crates/dns" }
 concord-group = { path = "crates/group" }
@@ -79,11 +81,9 @@ socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
 windows-sys = "0.61"
 
-# Serialization and config. serde-saphyr is pinned exactly because its error and
-# budget behavior is part of what the corpus tests pin.
+# Serialization and config.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-serde-saphyr = "=2.0.0"
 schemars = "1.2.3"
 age = { version = "0.11.5", features = ["armor"] }
 granit-parser = { version = "=2.0.0", default-features = false, features = ["std", "error_messages"] }
@@ -93,6 +93,7 @@ indexmap = { version = "2", features = ["serde"] }
 regex = "1.13.1"
 fancy-regex = "0.20"
 aho-corasick = "1.1.5"
+regex-syntax = "0.8.11"
 maxminddb = "0.32"
 prost = "0.14.4"
 ruzstd = "0.9.1"
@@ -105,6 +106,7 @@ rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
 boring = "5.4"
+boring-sys = "5.4"
 tokio-boring = "5.3"
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
@@ -131,15 +133,12 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 sha1 = "0.10"
 sha2 = "0.10"
 md-5 = "0.10"
-psl = "2"
 hmac = "0.12"
 blake2 = "0.10"
 blake3 = "1"
 ctr = "0.9"
 aes = "0.8"
-aes-cfb = { package = "aes", version = "0.9" }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-cfb-mode = "0.9"
 crc32fast = "1"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "reduced-round"] }
@@ -150,7 +149,7 @@ tun-rs = { version = "=2.8.16", default-features = false, features = ["async_tok
 smoltcp = { version = "0.14", default-features = false }
 route_manager = "0.2.17"
 core-foundation = "0.10"
-rtnetlink = "0.23"
+rtnetlink = "0.24"
 
 # Misc
 base64 = "0.22"
@@ -159,8 +158,11 @@ compact_str = { version = "0.10", features = ["serde"] }
 hex = "0.4"
 log = "0.4"
 num-bigint = { version = "0.4", default-features = false }
+idna = "1"
 percent-encoding = "2"
 proc-macro2 = { version = "1", default-features = false }
+# Built from the list revision `crates/group/data/public-suffix/VERSION` pins; they move together.
+psl = "=2.1.232"
 quote = { version = "1", default-features = false }
 rand = "0.9"
 smallvec = "1"
@@ -173,7 +175,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-brotli-decompressor = "5"
+brotli-decompressor = "6.2"
 x509-parser = { version = "0.18", default-features = false }
 rquickjs = { version = "0.14", default-features = false }
 jaq-core = { version = "3.1", default-features = false, features = ["std"] }
@@ -200,6 +202,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
+
+# cmake-rs builds C at opt-level 1 as CMake Release, which defines NDEBUG; level 0 keeps BoringSSL's asserts in tests.
+[profile.dev.package.boring-sys]
+opt-level = 0
 
 [profile.release]
 opt-level = "z"
@@ -241,6 +247,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.concord-proxy]
+opt-level = 3
+
+[profile.release.package.concord-quic]
 opt-level = 3
 
 [profile.release.package.concord-transport]

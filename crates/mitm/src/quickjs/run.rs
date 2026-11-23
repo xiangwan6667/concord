@@ -2,35 +2,37 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use concord_common::ScriptNotification;
 use concord_config::mitm::text::canonical_header;
 use concord_tls::TrustStore;
 use rand::RngCore;
-use rquickjs::context::EvalOptions;
+
+use super::bytecode::Thrown;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Object, Runtime, Value,
 };
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::task::JoinSet;
 use url::Url;
 
 use super::fetch::{Client, Fetch, Fetched};
 use super::store::Store;
 use crate::script::{
-    ConsoleSink, HeaderList, ScriptError, ScriptInvocation, ScriptResponse, ScriptResult,
+    ConsoleSink, HeaderList, NotifySink, ScriptError, ScriptInvocation, ScriptResponse,
+    ScriptResult,
 };
 
-const POLYFILL: &str = include_str!("polyfill.js");
-const PRELUDE: &str = include_str!("prelude.js");
-const QUANTUMULT: &str = include_str!("quantumult.js");
+pub(super) const POLYFILL: &str = include_str!("polyfill.js");
+pub(super) const PRELUDE: &str = include_str!("prelude.js");
+pub(super) const QUANTUMULT: &str = include_str!("quantumult.js");
 const DEFAULT_REQUEST_TIMEOUT_MS: f64 = 5000.0;
 const NO_DONE: &str = "the script ended without calling $done";
 const CANCELLED: &str = "the script was cancelled";
@@ -58,12 +60,12 @@ impl Drop for Cancel {
 }
 
 struct Setup {
-    source: String,
-    quantumult: bool,
+    program: Arc<Compiled>,
     input: String,
     store: Arc<Store>,
     name: String,
     console: Option<ConsoleSink>,
+    notify: Option<NotifySink>,
     memory_limit: u64,
     max_body: i64,
     jobs: UnboundedSender<HttpJob>,
@@ -71,7 +73,7 @@ struct Setup {
     cancel: Arc<AtomicBool>,
 }
 
-fn describe_exception(exception: &Exception<'_>) -> String {
+pub(super) fn describe_exception(exception: &Exception<'_>) -> String {
     let message = exception.message().unwrap_or_default();
     let name = exception
         .as_object()
@@ -116,7 +118,7 @@ fn header_json(header: &HeaderList) -> serde_json::Value {
     serde_json::to_value(header).unwrap_or_default()
 }
 
-fn build_input(invocation: &ScriptInvocation) -> String {
+pub(super) fn build_input(invocation: &ScriptInvocation) -> String {
     let mut session = [0u8; 4];
     rand::rng().fill_bytes(&mut session);
     let started = SystemTime::now()
@@ -126,6 +128,7 @@ fn build_input(invocation: &ScriptInvocation) -> String {
         "name": invocation.name,
         "kind": invocation.kind,
         "binary": invocation.binary_body,
+        "full": invocation.full_header,
         "system": os_name(),
         "started": started,
         "session": hex::encode(session),
@@ -137,6 +140,12 @@ fn build_input(invocation: &ScriptInvocation) -> String {
     }
     if let Some(argument) = &invocation.argument {
         input["argument"] = argument.clone();
+    }
+    if let Some(rule) = &invocation.rule {
+        input["rule"] = rule.clone();
+    }
+    if let Some(domain) = &invocation.domain {
+        input["domain"] = json!(domain);
     }
     if let Some(request) = &invocation.request {
         let mut value = json!({
@@ -165,14 +174,38 @@ fn build_input(invocation: &ScriptInvocation) -> String {
         if let Some(body) = &response.body {
             value["body"] = body_json(body, invocation.binary_body);
         }
+        if let Some(trailers) = &response.trailers {
+            value["trailers"] = header_json(trailers);
+        }
         input["response"] = value;
     }
     input.to_string()
 }
 
+/// A script's source and, once a run has compiled it, its bytecode.
+pub(super) struct Compiled {
+    source: String,
+    pub(super) quantumult: bool,
+    bytecode: OnceLock<Result<Vec<u8>, Thrown>>,
+}
+
+impl Compiled {
+    pub(super) fn new(quantumult: bool, source: String) -> Compiled {
+        Compiled {
+            source,
+            quantumult,
+            bytecode: OnceLock::new(),
+        }
+    }
+
+    fn bytecode(&self) -> &Result<Vec<u8>, Thrown> {
+        self.bytecode
+            .get_or_init(|| super::bytecode::compile(&self.source))
+    }
+}
+
 pub(super) async fn execute(
-    source: &str,
-    quantumult: bool,
+    program: Arc<Compiled>,
     store: Arc<Store>,
     trust: Arc<TrustStore>,
     invocation: ScriptInvocation,
@@ -187,12 +220,12 @@ pub(super) async fn execute(
         wake: wake.clone(),
     };
     let setup = Setup {
-        source: source.to_string(),
-        quantumult,
+        program,
         input: build_input(&invocation),
         store,
         name: invocation.name.clone(),
         console: invocation.console.clone(),
+        notify: invocation.notify.clone(),
         memory_limit: invocation.memory_limit,
         max_body: invocation.max_body_size,
         jobs,
@@ -205,12 +238,16 @@ pub(super) async fn execute(
             let _ = finished.send(run_thread(setup));
         })
         .map_err(|err| ScriptError(err.to_string()))?;
+    let run = invocation.dial.tasks();
+    let ended = run.child_token();
+    let fetches = run.with_stop(ended.clone());
+    let _ended = ended.drop_guard();
     let client = Arc::new(Client {
         dial: invocation.dial.clone(),
         trust,
         max_body: invocation.max_body_size,
+        tasks: fetches.clone(),
     });
-    let mut fetches = JoinSet::new();
     loop {
         tokio::select! {
             result = &mut outcome => {
@@ -344,7 +381,7 @@ fn install(ctx: &Ctx<'_>, state: &Rc<State>, setup: &Rc<Setup>) -> rquickjs::Res
         "notify",
         Function::new(
             ctx.clone(),
-            move |title: String, subtitle: String, body: String| {
+            move |title: String, subtitle: String, body: String, url: String| {
                 tracing::info!(
                     "[MITM] {} notifies {title:?} {subtitle:?} {body:?}",
                     notify.name
@@ -355,6 +392,18 @@ fn install(ctx: &Ctx<'_>, state: &Rc<State>, setup: &Rc<Setup>) -> rquickjs::Res
                         .filter(|part| !part.is_empty())
                         .collect();
                     console(&parts.join("\n"));
+                }
+                if let Some(sink) = &notify.notify {
+                    sink(ScriptNotification {
+                        script: notify.name.clone(),
+                        title,
+                        subtitle,
+                        body,
+                        url,
+                        at: std::time::SystemTime::now(),
+                        connection: None,
+                        exchange: None,
+                    });
                 }
             },
         )?,
@@ -404,15 +453,6 @@ fn ungzip(encoded: &str, limit: i64) -> Option<String> {
     (out.len() as u64 <= cap).then(|| STANDARD.encode(out))
 }
 
-fn eval(ctx: &Ctx<'_>, source: &str) -> Result<(), String> {
-    let mut options = EvalOptions::default();
-    options.strict = false;
-    ctx.eval_with_options::<Value<'_>, _>(source, options)
-        .catch(ctx)
-        .map(|_| ())
-        .map_err(|err| describe(&err))
-}
-
 fn call(ctx: &Ctx<'_>, name: &str, id: u32, json: Option<&str>) -> Result<(), String> {
     let function: Function<'_> = ctx.globals().get(name).map_err(|err| err.to_string())?;
     let result = match json {
@@ -442,13 +482,10 @@ fn run_thread(setup: Setup) -> Result<ScriptResult, ScriptError> {
 
     let started = context.with(|ctx| -> Result<(), String> {
         install(&ctx, &state, &setup).map_err(|err| err.to_string())?;
-        eval(&ctx, POLYFILL)?;
-        eval(&ctx, PRELUDE)?;
-        if setup.quantumult {
-            eval(&ctx, QUANTUMULT)?;
-        }
-        match eval(&ctx, &setup.source) {
-            Err(message) if state.done.borrow().is_none() => Err(message),
+        super::bytecode::run(&ctx, super::bytecode::prelude(setup.program.quantumult))?;
+        let program = setup.program.bytecode().as_ref().map_err(Clone::clone)?;
+        match super::bytecode::run(&ctx, program) {
+            Err(thrown) if state.done.borrow().is_none() => Err(thrown.into()),
             _ => Ok(()),
         }
     });
@@ -530,6 +567,7 @@ struct DoneJson {
     status: Option<i64>,
     header: Option<Vec<(String, Vec<String>)>>,
     body: Option<BodyJson>,
+    trailers: Option<Vec<(String, Vec<String>)>>,
     response: Option<ResponseJson>,
     abort: Option<bool>,
     value: Option<String>,
@@ -561,10 +599,12 @@ fn parse_result(json: &str) -> Result<ScriptResult, String> {
         status: status(done.status),
         header: done.header.map(to_list),
         body: done.body.as_ref().and_then(BodyJson::bytes),
+        trailers: done.trailers.map(to_list),
         response: done.response.map(|answer| ScriptResponse {
             status: status(answer.status),
             header: answer.header.map(to_list).unwrap_or_default(),
             body: answer.body.as_ref().and_then(BodyJson::bytes),
+            trailers: None,
         }),
         abort: done.abort.unwrap_or(false),
         value: done.value.unwrap_or_default().into_bytes(),

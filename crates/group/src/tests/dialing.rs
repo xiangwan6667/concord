@@ -46,7 +46,7 @@ proxy-groups:
   - {name: g, type: select, proxies: [y, z]}
 ",
     );
-    rig.out.select("g", "z").await;
+    rig.out.select("g", "z").await.unwrap();
     assert!(dial(&rig, "x").await.is_ok());
     assert_eq!((connects(&rig, "y"), connects(&rig, "z")), (0, 1));
 }
@@ -85,7 +85,7 @@ proxy-groups:
   - {name: g, type: select, proxies: [y], use: [p]}
 ",
     );
-    rig.out.select("g", "x").await;
+    rig.out.select("g", "x").await.unwrap();
     let err = dial(&rig, "x").await.err().expect("a loop");
     assert!(err.to_string().contains("loop"), "{err}");
     assert_eq!(rig.events.loops(), ["x"]);
@@ -353,4 +353,25 @@ proxy-groups:
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!((connects(&rig, "a"), connects(&rig, "n1")), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reject_variant_is_built_in_and_keeps_its_name() {
+    let rig = Rig::new(
+        "proxy-groups:
+  - {name: ads, type: select, proxies: [REJECT-TINYGIF, DIRECT]}
+",
+    );
+    for name in concord_config::builtin::REJECT_REPLIES {
+        let Resolved::Route { leaf, chain, .. } = rig.resolve(name) else {
+            panic!("{name} does not resolve to a route");
+        };
+        assert_eq!(leaf.info().kind, OutboundKind::Reject);
+        assert_eq!(&*leaf.info().name, name);
+        assert_eq!(chain.first().map(|exit| &**exit), Some(name));
+    }
+    let Resolved::Route { chain, .. } = rig.resolve("ads") else {
+        panic!("ads does not resolve to a route");
+    };
+    assert_eq!(&*chain[0], "REJECT-TINYGIF");
 }

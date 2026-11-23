@@ -409,7 +409,6 @@ pub struct TuicOpts {
     pub ip: String,
     pub heartbeat_interval: u32,
     pub tls: TlsOpts,
-    pub reduce_rtt: bool,
     pub request_timeout: u32,
     pub udp_relay_mode: String,
     pub congestion_controller: String,
@@ -503,6 +502,8 @@ pub struct AmneziaWgOpts {
     pub random_trailers: bool,
     pub disable_cookies: bool,
 }
+
+pub const IP_STACK_MODES: [&str; 3] = ["auto", "gvisor", "mips"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasqueOpts {
@@ -629,7 +630,6 @@ pub struct ShadowQuicOpts {
     pub alpn: Vec<String>,
     pub quic_versions: Vec<String>,
     pub udp_over_stream: bool,
-    pub zero_rtt: bool,
     pub keep_alive_interval: u32,
     pub congestion_controller: String,
     pub up: String,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use concord_dns::Resolver;
+use concord_common::sync::lock;
 use concord_inbound::ListenSpec;
 
 use super::Engine;
@@ -10,8 +10,19 @@ use crate::dns_server::DnsServer;
 use crate::faults::{Service, ServiceFault};
 
 impl Engine {
-    pub(super) async fn sync_dns_server(&self, address: &str, mark: u32, resolver: Arc<Resolver>) {
+    /// `dns.listen` serves only while the core runs, like the listeners.
+    pub(super) async fn sync_dns_server(&self, applied: &Applied) {
         let mut server = self.dns_server.lock().await;
+        let resolver = self
+            .runtime()
+            .filter(|_| self.running.load(Ordering::SeqCst))
+            .map(|runtime| runtime.dns.clone());
+        let Some(resolver) = resolver else {
+            *server = None;
+            self.faults.set_dns(None);
+            return;
+        };
+        let (address, mark) = (applied.dns_listen.as_str(), applied.dns_listen_mark);
         if let Some(running) = server.as_ref() {
             if running.address() == address && running.mark() == mark {
                 running.set_resolver(resolver);
@@ -23,7 +34,7 @@ impl Engine {
         if address.is_empty() {
             return;
         }
-        match DnsServer::start(address, mark, resolver, &self.tasks, &self.handle) {
+        match DnsServer::start(address, mark, resolver, &self.own) {
             Ok(started) => {
                 tracing::info!("DNS server listening at: {address}");
                 *server = Some(started);
@@ -46,15 +57,21 @@ impl Engine {
         if !self.running.load(Ordering::SeqCst) {
             return;
         }
-        let spec: ListenSpec = listen_spec(&applied.general);
+        let spec = ListenSpec {
+            host_credential: lock(&self.host_credential).clone(),
+            ..listen_spec(&applied.general)
+        };
         let handler = Arc::new(self.shared.tunnel.clone());
-        let errors = self.listeners.reconcile(&spec, handler).await;
+        let errors = self
+            .listeners
+            .reconcile(&spec, handler, self.shared.proxy_tasks.tasks())
+            .await;
         for error in &errors {
             tracing::error!("{error}");
         }
         self.faults
             .set_listeners(errors.iter().map(ServiceFault::listener).collect());
-        if !self.android {
+        if !self.shared.android {
             self.reconcile_tun(applied).await;
         }
     }
@@ -64,6 +81,7 @@ impl Engine {
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
             self.reconcile_listeners(applied).await;
+            self.sync_dns_server(applied).await;
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());
@@ -74,7 +92,9 @@ impl Engine {
         self.set_running(false);
         self.listeners.stop_all().await;
         self.faults.set_listeners(Vec::new());
-        if !self.android {
+        *self.dns_server.lock().await = None;
+        self.faults.set_dns(None);
+        if !self.shared.android {
             let mut slot = self.tun.lock().await;
             self.close_tun(&mut slot).await;
             self.faults.set_tun(None);

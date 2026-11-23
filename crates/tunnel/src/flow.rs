@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use concord_common::addr::unmap;
 use concord_common::{
-    Address, CORE_NAME, ConnMeta, DnsMode, FlowKey, FlowMeta, Host, InboundKind, ProcessInfo,
-    RouteState,
+    Address, CORE_NAME, ConnMeta, ConnTiming, DnsMode, FlowKey, FlowMeta, Host, HttpFacts,
+    InboundKind, ProcessInfo, RouteState,
 };
 use concord_dns::Resolver;
 use concord_rules::Observed;
@@ -29,6 +29,12 @@ pub(crate) struct FlowState {
     pub ip_resolved: bool,
     pub dscp: u8,
     pub observed: Observed,
+    /// The request a MITM upstream is dialed for, which HTTP rules read.
+    pub http: Option<Arc<HttpFacts>>,
+    /// Every address the rules' lookup gave, of which `dst_ip` is one.
+    pub resolved: Vec<IpAddr>,
+    pub timing: ConnTiming,
+    pub dns_queries: Vec<u64>,
 }
 
 /// `netip.ParseAddr`: an IPv6 literal may carry a `%zone`, which the address drops.
@@ -51,6 +57,8 @@ impl FlowState {
         }
         state.dst_ip = flow.dst_ip;
         state.port = flow.port;
+        state.timing = flow.timing.clone();
+        state.dns_queries = flow.dns_queries.clone();
         state
     }
 
@@ -62,6 +70,8 @@ impl FlowState {
             sniffed: self.sniff_host.is_some(),
             dst_ip: self.dst_ip,
             port: self.port,
+            timing: self.timing.clone(),
+            dns_queries: self.dns_queries.clone(),
         }
     }
 
@@ -97,7 +107,23 @@ impl FlowState {
             ip_resolved: false,
             dscp,
             observed: Observed::default(),
+            http: None,
+            resolved: Vec::new(),
+            timing: ConnTiming::start(),
+            dns_queries: Vec::new(),
         }
+    }
+
+    pub fn note_queries(&mut self, queries: impl IntoIterator<Item = u64>) {
+        for id in queries {
+            if !self.dns_queries.contains(&id) {
+                self.dns_queries.push(id);
+            }
+        }
+    }
+
+    pub fn is_inner(&self) -> bool {
+        self.meta.inbound.kind == InboundKind::Inner
     }
 
     pub fn valid(&self) -> bool {
@@ -122,12 +148,15 @@ impl FlowState {
     pub fn route_state(&self) -> RouteState {
         RouteState {
             host: self.rule_host().cloned(),
+            dialed: self.sniff_host.as_ref().and(self.host.clone()),
             ip: self.dst_ip,
             ip_resolved: self.ip_resolved,
             process: self.process.clone(),
             process_looked_up: self.process_looked_up,
             special_rules: self.special_rules.clone(),
             rematch_name: self.rematch_name.clone(),
+            http: self.http.clone(),
+            scripts: Vec::new(),
         }
     }
 
@@ -242,7 +271,8 @@ impl FlowState {
 /// `preHandleMetadata`. An error means a fake-ip with no record behind it.
 pub(crate) fn pre_handle(flow: &mut FlowState, dns: &Resolver) -> Result<(), String> {
     if let (true, None, Some(ip)) = (dns.mapping_enabled(), &flow.host, flow.dst_ip) {
-        if let Some(host) = dns.find_host_by_ip(ip) {
+        if let Some((host, query)) = dns.find_answer_by_ip(ip) {
+            flow.note_queries(query);
             flow.dns_mode = Some(DnsMode::RedirHost);
             let is_fake = dns.is_fake_ip(ip);
             let (node, found) = if is_fake {

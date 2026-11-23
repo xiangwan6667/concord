@@ -3,23 +3,39 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
-    Change, ConnRecord, DnsRecord, GeneralChange as EngineChange, LogLevel as EngineLevel, Origin,
-    StateChange,
+    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason,
+    FailureKind, GeneralChange as EngineChange, LogLevel as EngineLevel, Origin, StateChange,
 };
 use concord_engine::{
     DelayRecord as EngineDelay, Failure, GeneralView, GroupView, NodeStateView, NodeView,
-    ProviderView, QueryView, RecordView, Service,
+    ProviderView, QueryError, QueryView, RecordView, Service,
 };
 use concord_proto::ApiError;
 use concord_proto::types::{
-    Capabilities, ChangeOrigin, ConnectionInfo, CoreEvent, DelayRecord, DnsEntry, DnsQueryResult,
-    DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features, GeneralChange,
-    GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo, ProviderKind, ProxyState,
-    ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth, Warning,
+    Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
+    ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
+    DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
+    GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
+    ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
+    Warning,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+
+mod capture;
+mod module;
+mod probe;
+mod profile;
+
+pub use self::capture::{
+    body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
+    script_output, status_class,
+};
+
+pub use self::module::{module_status, module_view, validation};
+pub use self::probe::{outbound_ip, service_item};
+pub use self::profile::{profile_inspect, profile_outbounds};
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -79,6 +95,7 @@ pub fn engine_level(level: LogLevel) -> EngineLevel {
 
 pub fn dns_entry(record: &DnsRecord) -> DnsEntry {
     DnsEntry {
+        id: record.id,
         domain: record.domain.clone(),
         query_type: record.qtype.clone(),
         initiator: record.initiator.as_str().to_string(),
@@ -144,8 +161,59 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
             .collect(),
         rule: record.rule.to_string(),
         rule_payload: record.rule_payload.to_string(),
+        rule_index: record.rule_index,
         upload: record.upload.load(Ordering::Relaxed),
         download: record.download.load(Ordering::Relaxed),
+        failure: record.failure.get().map(connection_failure),
+        timing: connection_timing(&record.timing),
+        dns_queries: record.dns_queries.to_vec(),
+    }
+}
+
+fn connection_timing(timing: &ConnTiming) -> Option<ConnectionTiming> {
+    Some(ConnectionTiming {
+        accepted: unix_millis(timing.accepted()?),
+        dns_start: timing.get(ConnStep::DnsStart),
+        dns_end: timing.get(ConnStep::DnsEnd),
+        routed: timing.get(ConnStep::Routed),
+        dial_start: timing.get(ConnStep::DialStart),
+        connected: timing.get(ConnStep::Connected),
+        tls: timing.get(ConnStep::Tls),
+        dial_end: timing.get(ConnStep::DialEnd),
+        target_tls: timing.get(ConnStep::TargetTls),
+        decrypted: timing.get(ConnStep::Decrypted),
+    })
+}
+
+pub fn connection_end(id: u64, end: &ConnEnd) -> ConnectionEnd {
+    ConnectionEnd {
+        id,
+        reason: match end.reason {
+            EndReason::Local => ConnectionEndReason::Local,
+            EndReason::Remote => ConnectionEndReason::Remote,
+            EndReason::Finished => ConnectionEndReason::Finished,
+            EndReason::Timeout => ConnectionEndReason::Timeout,
+            EndReason::Reset => ConnectionEndReason::Reset,
+            EndReason::Core => ConnectionEndReason::Core,
+            EndReason::Error => ConnectionEndReason::Error,
+            EndReason::Failed => ConnectionEndReason::Failed,
+        },
+        ended_at: unix_millis(end.at),
+        message: end.message.clone(),
+    }
+}
+
+fn connection_failure(failure: &ConnFailure) -> ConnectionFailure {
+    ConnectionFailure {
+        kind: match failure.kind {
+            FailureKind::Timeout => ConnectionFailureKind::Timeout,
+            FailureKind::Refused => ConnectionFailureKind::Refused,
+            FailureKind::Unreachable => ConnectionFailureKind::Unreachable,
+            FailureKind::Dns => ConnectionFailureKind::Dns,
+            FailureKind::Handshake => ConnectionFailureKind::Handshake,
+            FailureKind::Other => ConnectionFailureKind::Other,
+        },
+        message: failure.message.clone(),
     }
 }
 
@@ -210,6 +278,7 @@ pub fn resource_event(update: concord_common::ResourceUpdate) -> CoreEvent {
         Kind::ProxyProvider => ResourceKind::ProxyProvider,
         Kind::RuleProvider => ResourceKind::RuleProvider,
         Kind::Geo => ResourceKind::Geo,
+        Kind::MitmModule => ResourceKind::MitmModule,
     };
     let (phase, error) = match update.phase {
         Phase::Updating => (ResourcePhase::Updating, String::new()),
@@ -402,61 +471,45 @@ pub fn capabilities(source: concord_engine::Capabilities) -> Capabilities {
     }
 }
 
-/// Who is at fault when an engine call fails with a plain `core_error`: the data
-/// the caller named, or the core.
+/// Who is at fault for a failure the engine does not classify: the data the caller
+/// named, or the core.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blame {
     Data,
     Core,
 }
 
-fn detail<'a>(failure: &'a Failure, key: &str) -> Option<&'a str> {
-    failure.details.as_ref()?.get(key)?.as_str()
-}
-
-/// Reads the codes the engine has always used. The message text is only passed
-/// through for people; nothing here depends on it, except the one file-missing
-/// phrase `ops::read_file` writes.
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
-    let message = failure.message.clone();
-    match failure.code.as_str() {
-        "config_rejected" => ApiError::rejected(message, true),
-        "invalid_arguments" => ApiError::invalid_params(message),
-        "provider_not_found" => ApiError::not_found(
-            "provider",
-            detail(&failure, "providerName").unwrap_or_default(),
-        ),
-        "provider_updating" => ApiError::conflict("updating", message),
-        "rule_set_empty" | "rule_set_mixed" | "rule_set_invalid" => {
-            ApiError::rejected_because(&failure.code, message)
+    let message = failure.to_string();
+    match failure {
+        Failure::ConfigRejected(_) => ApiError::rejected(message, true),
+        Failure::InvalidArguments(_) => ApiError::invalid_params(message),
+        Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
+        Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
+        Failure::ProviderNotFound { provider } => ApiError::not_found("provider", provider),
+        Failure::ProviderUpdating { .. } | Failure::GeoUpdating(_) => {
+            ApiError::conflict("updating", message)
         }
-        "provider_update_error" => ApiError::rejected(message, false),
-        "request_error" => match detail(&failure, "reason") {
-            Some("timeout") => {
-                ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message)
-            }
-            _ => ApiError::unavailable(
-                detail(&failure, "providerName")
-                    .unwrap_or_default()
-                    .to_string(),
-                message,
-            ),
+        Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
+        Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
+        Failure::Request {
+            timed_out: true, ..
+        } => ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message),
+        Failure::Request { provider, .. } => {
+            ApiError::unavailable(provider.unwrap_or_default(), message)
+        }
+        Failure::UnknownGeo(_) => ApiError::invalid_field("type", message),
+        Failure::Open { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
+            ApiError::not_found("file", path)
+        }
+        Failure::Open { .. }
+        | Failure::Config(_)
+        | Failure::Io(_)
+        | Failure::InvalidQuery(QueryError::Exchange(_))
+        | Failure::Core(_) => match blame {
+            Blame::Data => ApiError::rejected(message, false),
+            Blame::Core => ApiError::internal(message),
         },
-        "request_bad_response" => ApiError::unavailable(
-            detail(&failure, "providerName")
-                .unwrap_or_default()
-                .to_string(),
-            message,
-        ),
-        _ if message.ends_with(": no such file or directory") => {
-            let name = message
-                .strip_prefix("open ")
-                .and_then(|rest| rest.strip_suffix(": no such file or directory"))
-                .unwrap_or_default();
-            ApiError::not_found("file", name)
-        }
-        _ if blame == Blame::Data => ApiError::rejected(message, false),
-        _ => ApiError::internal(message),
     }
 }
 
@@ -571,71 +624,59 @@ mod tests {
     }
 
     #[test]
-    fn rule_set_failures_keep_their_reason() {
-        let error = api_error(
-            Failure::new("rule_set_mixed", "mixed behaviours"),
-            Blame::Core,
-        );
-        let ErrorData::Rejected { reason, .. } = error.data else {
-            panic!("{error:?}");
-        };
-        assert_eq!(reason.as_deref(), Some("rule_set_mixed"));
-    }
-
-    #[test]
     fn connection_ids_count_up() {
         let (first, second) = (record("a", None), record("b", None));
         assert!(second.seq > first.seq);
     }
 
-    fn failure(code: &str, message: &str, details: Option<Value>) -> Failure {
-        let mut failure = Failure::new(code, message);
-        failure.details = details;
-        failure
-    }
-
     #[test]
-    fn engine_codes_become_error_kinds() {
+    fn engine_failures_become_error_kinds() {
         let kind = |failure, blame| api_error(failure, blame).data.kind();
+        let text = |text: &str| text.to_string();
+        let request = |timed_out| Failure::Request {
+            provider: Some(text("p")),
+            timed_out,
+            source: "x".into(),
+        };
         assert_eq!(
-            kind(failure("config_rejected", "bad", None), Blame::Core),
+            kind(Failure::ConfigRejected(text("bad")), Blame::Core),
             "rejected"
         );
         assert_eq!(
-            kind(failure("invalid_arguments", "x", None), Blame::Core),
+            kind(Failure::InvalidArguments(text("x")), Blame::Core),
             "invalid_params"
         );
         assert_eq!(
-            kind(failure("provider_updating", "x", None), Blame::Core),
+            kind(
+                Failure::ProviderUpdating {
+                    provider: text("p")
+                },
+                Blame::Core
+            ),
             "conflict"
         );
         assert_eq!(
-            kind(failure("provider_update_error", "x", None), Blame::Core),
+            kind(Failure::GeoUpdating(text("ASN")), Blame::Core),
+            "conflict"
+        );
+        assert_eq!(
+            kind(
+                Failure::ProviderUpdate {
+                    provider: text("p"),
+                    source: "x".into()
+                },
+                Blame::Core
+            ),
             "rejected"
         );
-        assert_eq!(
-            kind(failure("rule_set_mixed", "x", None), Blame::Core),
-            "rejected"
-        );
-        assert_eq!(
-            kind(failure("request_bad_response", "x", None), Blame::Core),
-            "unavailable"
-        );
-        assert_eq!(
-            kind(failure("core_error", "boom", None), Blame::Core),
-            "internal"
-        );
-        assert_eq!(
-            kind(failure("core_error", "bad yaml", None), Blame::Data),
-            "rejected"
-        );
+        assert_eq!(kind(request(false), Blame::Core), "unavailable");
+        assert_eq!(kind(Failure::core("boom"), Blame::Core), "internal");
+        assert_eq!(kind(Failure::core("bad yaml"), Blame::Data), "rejected");
         assert_eq!(
             api_error(
-                failure(
-                    "provider_not_found",
-                    "x",
-                    Some(json!({"providerName": "p"}))
-                ),
+                Failure::ProviderNotFound {
+                    provider: text("p")
+                },
                 Blame::Core
             )
             .data,
@@ -645,19 +686,32 @@ mod tests {
             }
         );
         assert_eq!(
-            api_error(
-                failure("request_error", "x", Some(json!({"reason": "timeout"}))),
-                Blame::Core
-            )
-            .data,
+            api_error(request(true), Blame::Core).data,
             ErrorData::Timeout { after: None }
         );
+        let field = |path: &str| ErrorData::InvalidParams {
+            path: Some(path.into()),
+        };
         assert_eq!(
-            api_error(
-                failure("core_error", "open /a/b: no such file or directory", None),
-                Blame::Data
-            )
-            .data,
+            api_error(Failure::InvalidQuery(QueryError::Name), Blame::Core).data,
+            field("name")
+        );
+        assert_eq!(
+            api_error(Failure::InvalidQuery(QueryError::Type), Blame::Core).data,
+            field("qtype")
+        );
+        assert_eq!(
+            api_error(Failure::UnknownGeo(text("FOO")), Blame::Core).data,
+            ErrorData::InvalidParams {
+                path: Some("type".into())
+            }
+        );
+        let missing = Failure::Open {
+            path: text("/a/b"),
+            source: std::io::ErrorKind::NotFound.into(),
+        };
+        assert_eq!(
+            api_error(missing, Blame::Data).data,
             ErrorData::NotFound {
                 entity: "file".into(),
                 name: "/a/b".into()

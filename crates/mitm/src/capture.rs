@@ -1,10 +1,11 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use concord_common::exchange_query::{ContentKind, StatusClass};
+use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
-use serde::{Serialize, Serializer};
 use time::OffsetDateTime;
 
 use crate::limits::{
@@ -13,104 +14,17 @@ use crate::limits::{
 };
 use crate::script::HeaderList;
 
+mod query;
+mod wire;
+
+pub use query::{App, Facets, QueryAnswer, RateBucket};
+use query::{mime_of, split_url};
+pub use wire::{Action, AnsweredBy, Body, Exchange, ExchangeList, ExchangeSummary, RouteNote};
+
 const EXCHANGE_OVERHEAD: i64 = std::mem::size_of::<Capture>() as i64;
 
 pub const PHASE_REQUEST: &str = "request";
 pub const PHASE_RESPONSE: &str = "response";
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn is_empty(value: &str) -> bool {
-    value.is_empty()
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ExchangeSummary {
-    pub id: i64,
-    #[serde(with = "time::serde::rfc3339")]
-    pub start: OffsetDateTime,
-    #[serde(skip_serializing_if = "is_false")]
-    pub pending: bool,
-    pub duration: i64,
-    pub method: String,
-    pub url: String,
-    pub status: i32,
-    #[serde(rename = "request-size")]
-    pub request_size: i64,
-    #[serde(rename = "response-size")]
-    pub response_size: i64,
-    #[serde(skip_serializing_if = "is_empty")]
-    pub error: String,
-}
-
-/// One request as the rules left it: the headers sent upstream and those
-/// answered to the client. The sizes and the protocol are the client's.
-#[derive(Clone, Debug, Serialize)]
-pub struct Exchange {
-    #[serde(flatten)]
-    pub summary: ExchangeSummary,
-    #[serde(skip_serializing_if = "is_empty")]
-    pub connection: String,
-    #[serde(rename = "original-url", skip_serializing_if = "is_empty")]
-    pub original_url: String,
-    pub proto: String,
-    pub ttfb: i64,
-    #[serde(rename = "request-header")]
-    pub request_header: HeaderList,
-    #[serde(rename = "response-header")]
-    pub response_header: Option<HeaderList>,
-    pub actions: Vec<Action>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Action {
-    pub kind: String,
-    #[serde(skip_serializing_if = "is_empty")]
-    pub phase: String,
-    #[serde(skip_serializing_if = "is_empty")]
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ExchangeList {
-    pub capturing: bool,
-    #[serde(skip_serializing_if = "Option::is_none", with = "since_format")]
-    pub since: Option<OffsetDateTime>,
-    pub exchanges: Vec<ExchangeSummary>,
-}
-
-mod since_format {
-    use serde::Serializer;
-    use time::OffsetDateTime;
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<OffsetDateTime>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(at) => time::serde::rfc3339::serialize(at, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-}
-
-/// A body as kept, decoded unless `encoding` names a coding left on it.
-#[derive(Clone, Debug, Serialize)]
-pub struct Body {
-    #[serde(serialize_with = "base64_bytes")]
-    pub data: Vec<u8>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "is_empty")]
-    pub encoding: String,
-}
-
-fn base64_bytes<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    use base64::Engine as _;
-    serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(data))
-}
 
 #[derive(Default)]
 struct KeptBody {
@@ -128,9 +42,12 @@ struct Record {
 
 pub struct Capture {
     store: Arc<CaptureStore>,
+    id: i64,
     started: Instant,
     body_limit: i64,
-    connection: Mutex<String>,
+    connection: Mutex<Option<Arc<ConnTag>>>,
+    /// The store's version when this last changed, written under the store's lock.
+    changed: AtomicU64,
     size: AtomicI64,
     dropped: AtomicBool,
     request_size: AtomicI64,
@@ -141,6 +58,8 @@ pub struct Capture {
 struct StoreInner {
     since: OffsetDateTime,
     last_id: i64,
+    /// Counts every change to a held exchange, for the `since` of a query.
+    version: u64,
     records: VecDeque<Arc<Capture>>,
     by_id: HashMap<i64, Arc<Capture>>,
     by_connection: HashMap<String, Vec<Arc<Capture>>>,
@@ -163,6 +82,7 @@ impl CaptureStore {
             inner: Mutex::new(StoreInner {
                 since: OffsetDateTime::now_utc(),
                 last_id: 0,
+                version: 0,
                 records: VecDeque::new(),
                 by_id: HashMap::new(),
                 by_connection: HashMap::new(),
@@ -291,18 +211,21 @@ impl CaptureStore {
         method: &str,
         url: &str,
         proto: &str,
-        request_header: HeaderList,
+        request_header: impl FnOnce() -> HeaderList,
     ) -> Cap {
         if !self.is_on() {
-            return Cap(None);
+            return Cap::default();
         }
+        let request_header = request_header();
         let mut inner = lock(&self.inner);
         if !self.is_on() {
-            return Cap(None);
+            return Cap::default();
         }
         inner.last_id += 1;
+        inner.version += 1;
         let id = inner.last_id;
         let now = OffsetDateTime::now_utc();
+        let (host, path) = split_url(url);
         let exchange = Exchange {
             summary: ExchangeSummary {
                 id,
@@ -315,21 +238,35 @@ impl CaptureStore {
                 request_size: 0,
                 response_size: 0,
                 error: String::new(),
+                host: host.to_string(),
+                path: path.to_string(),
+                content_type: String::new(),
+                status_class: StatusClass::Pending,
+                kind: ContentKind::Other,
+                rewritten: false,
+                action_kinds: Vec::new(),
+                answer: None,
+                connection_id: None,
+                app: None,
             },
             connection: String::new(),
             original_url: String::new(),
             proto: proto.to_string(),
+            reason: "",
             ttfb: 0,
             request_header,
             response_header: None,
             actions: Vec::new(),
+            route: None,
         };
         let size = exchange.footprint();
         let capture = Arc::new(Capture {
             store: self.clone(),
+            id,
             started: Instant::now(),
             body_limit: inner.max_body,
-            connection: Mutex::new(String::new()),
+            connection: Mutex::new(None),
+            changed: AtomicU64::new(inner.version),
             size: AtomicI64::new(size),
             dropped: AtomicBool::new(false),
             request_size: AtomicI64::new(0),
@@ -345,7 +282,10 @@ impl CaptureStore {
         inner.by_id.insert(id, capture.clone());
         inner.bytes += size;
         inner.evict();
-        Cap(Some(capture))
+        Cap {
+            capture: Some(capture),
+            sent_on: Arc::default(),
+        }
     }
 
     fn grow(&self, capture: &Capture, delta: i64) {
@@ -353,13 +293,31 @@ impl CaptureStore {
         if capture.dropped.load(Ordering::Relaxed) {
             return;
         }
-        capture.size.fetch_add(delta, Ordering::Relaxed);
-        inner.bytes += delta;
-        inner.evict();
+        inner.grow(capture, delta);
+    }
+
+    /// The change is already in the record, so a query that reads it before the version moves
+    /// sends it again with the next `since` rather than missing it.
+    fn changed(&self, capture: &Capture, delta: i64) {
+        let mut inner = lock(&self.inner);
+        if capture.dropped.load(Ordering::Relaxed) {
+            return;
+        }
+        inner.version += 1;
+        capture.changed.store(inner.version, Ordering::Relaxed);
+        if delta != 0 {
+            inner.grow(capture, delta);
+        }
     }
 }
 
 impl StoreInner {
+    fn grow(&mut self, capture: &Capture, delta: i64) {
+        capture.size.fetch_add(delta, Ordering::Relaxed);
+        self.bytes += delta;
+        self.evict();
+    }
+
     fn clear(&mut self) {
         for capture in &self.records {
             capture.drop_data();
@@ -379,45 +337,54 @@ impl StoreInner {
             };
             capture.drop_data();
             self.bytes -= capture.size.load(Ordering::Relaxed);
-            let (id, started) = {
-                let record = lock(&capture.record);
-                (record.exchange.summary.id, record.exchange.summary.start)
-            };
-            self.by_id.remove(&id);
+            let started = lock(&capture.record).exchange.summary.start;
+            self.by_id.remove(&capture.id);
             self.unlink(&capture);
             self.since = started;
         }
     }
 
     fn unlink(&mut self, capture: &Arc<Capture>) {
-        let connection = std::mem::take(&mut *lock(&capture.connection));
-        if connection.is_empty() {
+        let Some(connection) = lock(&capture.connection).take() else {
             return;
-        }
-        if let Some(list) = self.by_connection.get_mut(&connection) {
+        };
+        if let Some(list) = self.by_connection.get_mut(&connection.id) {
             list.retain(|other| !Arc::ptr_eq(other, capture));
             if list.is_empty() {
-                self.by_connection.remove(&connection);
+                self.by_connection.remove(&connection.id);
             }
         }
     }
 }
 
 impl Exchange {
+    fn rewritten(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
     fn footprint(&self) -> i64 {
         let actions: usize = self
             .actions
             .iter()
-            .map(|action| action.kind.len() + action.phase.len() + action.detail.len())
+            .map(|action| action.phase.len() + action.detail.len() + action.module.len())
             .sum();
+        let route = self.route.as_ref().map_or(0, |route| {
+            route.rule.len()
+                + route.rule_payload.len()
+                + route.chains.iter().map(String::len).sum::<usize>()
+        });
         EXCHANGE_OVERHEAD
             + (self.summary.method.len()
                 + self.summary.url.len()
                 + self.original_url.len()
                 + self.summary.error.len()
+                + self.summary.host.len()
+                + self.summary.path.len()
+                + self.summary.content_type.len()
                 + header_size(Some(&self.request_header))
                 + header_size(self.response_header.as_ref())
-                + actions) as i64
+                + actions
+                + route) as i64
     }
 }
 
@@ -440,16 +407,17 @@ impl Capture {
     }
 
     fn snapshot(&self) -> Exchange {
-        let record = lock(&self.record);
-        let mut exchange = record.exchange.clone();
-        drop(record);
-        exchange.connection = lock(&self.connection).clone();
-        exchange.summary.request_size = self.request_size.load(Ordering::Relaxed);
-        exchange.summary.response_size = self.response_size.load(Ordering::Relaxed);
-        if exchange.summary.pending {
-            exchange.summary.duration = millis(self.started);
-        }
-        exchange
+        self.view(|view| {
+            let mut exchange = view.exchange.clone();
+            exchange.summary = self.summary_of(view);
+            exchange.connection = view.conn.map(|conn| conn.id.clone()).unwrap_or_default();
+            exchange.reason = u16::try_from(exchange.summary.status)
+                .ok()
+                .and_then(|status| http::StatusCode::from_u16(status).ok())
+                .and_then(|status| status.canonical_reason())
+                .unwrap_or_default();
+            exchange
+        })
     }
 
     fn update(&self, change: impl FnOnce(&mut Exchange)) {
@@ -459,9 +427,7 @@ impl Capture {
             change(&mut record.exchange);
             record.exchange.footprint() - before
         };
-        if delta != 0 {
-            self.store.grow(self, delta);
-        }
+        self.store.changed(self, delta);
     }
 
     /// Counts what a body holds, sized from its declared length so that growing it copies nothing.
@@ -511,46 +477,81 @@ fn millis(since: Instant) -> i64 {
 
 /// A capture that may not exist: every method does nothing while capture is off.
 #[derive(Clone, Default)]
-pub struct Cap(Option<Arc<Capture>>);
+pub struct Cap {
+    capture: Option<Arc<Capture>>,
+    /// Kept with capture off too, for the scripts that run on the exchange.
+    sent_on: Arc<Mutex<Option<Arc<ConnTag>>>>,
+}
 
 impl Cap {
-    pub fn is_some(&self) -> bool {
-        self.0.is_some()
+    /// The id of the upstream connection the exchange last went out on.
+    pub fn connection(&self) -> Option<u64> {
+        lock(&self.sent_on).as_ref().map(|conn| conn.seq)
     }
 
-    pub fn note(&self, kind: &str, phase: &str, detail: &str) {
-        if let Some(c) = &self.0 {
+    pub fn exchange(&self) -> Option<i64> {
+        self.capture.as_ref().map(|c| c.id)
+    }
+
+    pub fn is_some(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub fn note(&self, kind: &'static str, phase: &str, detail: &str, module: Option<&str>) {
+        if let Some(c) = &self.capture {
             c.update(|e| {
                 e.actions.push(Action {
-                    kind: kind.to_string(),
+                    kind,
                     phase: phase.to_string(),
                     detail: detail.to_string(),
+                    module: module.unwrap_or_default().to_string(),
                 })
             });
         }
     }
 
+    pub fn answered(&self, answer: AnsweredBy) {
+        if let Some(c) = &self.capture {
+            c.update(|e| e.summary.answer = Some(answer));
+        }
+    }
+
     pub fn set_request_length(&self, length: i64) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             lock(&c.record).request_body.length = length;
         }
     }
 
-    pub fn sent(&self, url: &str, header: HeaderList) {
-        if let Some(c) = &self.0 {
+    pub fn sent(&self, url: &str, header: impl FnOnce() -> HeaderList) {
+        if let Some(c) = &self.capture {
             let url = url.to_string();
+            let header = header();
             c.update(|e| {
                 if url != e.summary.url && e.original_url.is_empty() {
                     e.original_url = e.summary.url.clone();
                 }
+                let (host, path) = split_url(&url);
+                (e.summary.host, e.summary.path) = (host.to_string(), path.to_string());
                 e.summary.url = url;
                 e.request_header = header;
             });
         }
     }
 
-    pub fn responded(&self, status: u16, header: HeaderList) {
-        if let Some(c) = &self.0 {
+    pub fn routed(&self, chain: &[Arc<str>], rule: Option<&RuleLabel>) {
+        if let Some(c) = &self.capture {
+            let note = RouteNote {
+                rule: rule.map_or_else(String::new, |rule| rule.name.to_string()),
+                rule_payload: rule.map_or_else(String::new, |rule| rule.payload.to_string()),
+                chains: chain.iter().map(ToString::to_string).collect(),
+            };
+            c.update(|e| e.route = Some(note));
+        }
+    }
+
+    pub fn responded(&self, status: u16, header: impl FnOnce() -> HeaderList) {
+        if let Some(c) = &self.capture {
+            let header = header();
             let ttfb = millis(c.started);
             if let Some(length) = header
                 .get("Content-Length")
@@ -559,8 +560,14 @@ impl Cap {
             {
                 lock(&c.record).response_body.length = length;
             }
+            let content_type = header
+                .get("Content-Type")
+                .and_then(|values| values.first())
+                .map(|value| mime_of(value))
+                .unwrap_or_default();
             c.update(|e| {
                 e.summary.status = i32::from(status);
+                e.summary.content_type = content_type;
                 e.response_header = Some(header);
                 e.ttfb = ttfb;
             });
@@ -568,7 +575,7 @@ impl Cap {
     }
 
     pub fn fail(&self, error: &str) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             c.update(|e| {
                 if e.summary.error.is_empty() {
                     e.summary.error = error.to_string();
@@ -578,7 +585,7 @@ impl Cap {
     }
 
     pub fn finish(&self) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             c.update(|e| {
                 e.summary.pending = false;
                 e.summary.duration = millis(c.started);
@@ -587,57 +594,67 @@ impl Cap {
     }
 
     pub fn add_request_size(&self, bytes: usize) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             c.request_size.fetch_add(bytes as i64, Ordering::Relaxed);
         }
     }
 
     pub fn add_response_size(&self, bytes: usize) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             c.response_size.fetch_add(bytes as i64, Ordering::Relaxed);
         }
     }
 
     pub fn keep_request(&self, data: &[u8]) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             c.keep(false, data);
         }
     }
 
     pub fn keep_response(&self, data: &[u8]) {
-        if let Some(c) = &self.0 {
+        if let Some(c) = &self.capture {
             c.keep(true, data);
         }
     }
 
     /// Files the exchange under the upstream connection it went out on; HTTP/2
     /// may retry it on another.
-    pub fn attach(&self, connection: &str) {
-        let Some(c) = &self.0 else { return };
-        if connection.is_empty() {
-            return;
+    pub fn attach(&self, connection: Option<&Arc<ConnTag>>) {
+        if let Some(connection) = connection {
+            *lock(&self.sent_on) = Some(connection.clone());
         }
+        let (Some(c), Some(connection)) = (&self.capture, connection) else {
+            return;
+        };
         let mut inner = lock(&c.store.inner);
-        if c.dropped.load(Ordering::Relaxed) || *lock(&c.connection) == connection {
+        if c.dropped.load(Ordering::Relaxed)
+            || lock(&c.connection)
+                .as_ref()
+                .is_some_and(|held| held.id == connection.id)
+        {
             return;
         }
         inner.unlink(c);
-        *lock(&c.connection) = connection.to_string();
+        *lock(&c.connection) = Some(connection.clone());
         inner
             .by_connection
-            .entry(connection.to_string())
+            .entry(connection.id.clone())
             .or_default()
             .push(c.clone());
+        inner.version += 1;
+        c.changed.store(inner.version, Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub(crate) fn id(&self) -> Option<i64> {
-        self.0.as_ref().map(|c| lock(&c.record).exchange.summary.id)
+        self.capture
+            .as_ref()
+            .map(|c| lock(&c.record).exchange.summary.id)
     }
 
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> i64 {
-        self.0
+        self.capture
             .as_ref()
             .map_or(0, |c| c.size.load(Ordering::Relaxed))
     }
@@ -663,8 +680,15 @@ mod tests {
         (pressure, store)
     }
 
+    fn conn(id: &str) -> Arc<ConnTag> {
+        Arc::new(ConnTag {
+            id: id.to_string(),
+            ..ConnTag::default()
+        })
+    }
+
     fn begin(store: &Arc<CaptureStore>, url: &str) -> Cap {
-        store.begin("GET", url, "HTTP/1.1", HeaderList::new())
+        store.begin("GET", url, "HTTP/1.1", HeaderList::new)
     }
 
     #[test]
@@ -672,9 +696,9 @@ mod tests {
         let (_, store) = store();
         let a = begin(&store, "https://a.test/1");
         let b = begin(&store, "https://a.test/2");
-        a.attach("c1");
-        b.attach("c1");
-        b.attach("c2");
+        a.attach(Some(&conn("c1")));
+        b.attach(Some(&conn("c1")));
+        b.attach(Some(&conn("c2")));
         a.finish();
         let list = store.exchanges("c1");
         assert!(list.capturing && list.since.is_some());
@@ -689,7 +713,7 @@ mod tests {
     fn a_sent_request_keeps_the_original_url() {
         let (_, store) = store();
         let cap = begin(&store, "https://a.test/old");
-        cap.sent("https://a.test/new", HeaderList::new());
+        cap.sent("https://a.test/new", HeaderList::new);
         let exchange = store.find(cap.id().unwrap()).unwrap();
         assert_eq!(exchange.summary.url, "https://a.test/new");
         assert_eq!(exchange.original_url, "https://a.test/old");
@@ -703,7 +727,7 @@ mod tests {
             .map(|i| begin(&store, &format!("https://a.test/{i}")))
             .collect();
         for cap in &caps {
-            cap.attach("c");
+            cap.attach(Some(&conn("c")));
         }
         let list = store.exchanges("c");
         assert_eq!(list.exchanges.len(), 2);
@@ -780,11 +804,13 @@ mod tests {
     fn json_matches_the_wire_names() {
         let (_, store) = store();
         let cap = begin(&store, "https://a.test/");
-        cap.responded(
-            200,
-            HeaderList::from([("Content-Length".to_string(), vec!["3".to_string()])]),
-        );
-        cap.note("script", PHASE_RESPONSE, "Ads");
+        cap.responded(200, || {
+            HeaderList::from([("Content-Length".to_string(), vec!["3".to_string()])])
+        });
+        cap.note("header-rewrite", PHASE_REQUEST, "", None);
+        cap.note("script", PHASE_RESPONSE, "Sample", Some("Sample note"));
+        cap.note("header-rewrite", PHASE_REQUEST, "", Some("Sample note"));
+        cap.answered(AnsweredBy::MapLocal);
         let json = serde_json::to_value(store.find(cap.id().unwrap()).unwrap()).unwrap();
         for key in [
             "id",
@@ -805,6 +831,19 @@ mod tests {
             assert!(json.get(key).is_some(), "{key} in {json}");
         }
         assert!(json.get("error").is_none() && json.get("connection").is_none());
-        assert_eq!(json["actions"][0]["kind"], "script");
+        assert_eq!(json["reason"], "OK");
+        let pending = begin(&store, "https://a.test/pending");
+        let unnamed = begin(&store, "https://a.test/unnamed");
+        unnamed.responded(599, HeaderList::new);
+        for cap in [pending, unnamed] {
+            let json = serde_json::to_value(store.find(cap.id().unwrap()).unwrap()).unwrap();
+            assert!(json.get("reason").is_none(), "{json}");
+        }
+        assert_eq!(json["actions"][1]["kind"], "script");
+        assert_eq!(
+            json["action-kinds"],
+            serde_json::json!(["header-rewrite", "script"])
+        );
+        assert_eq!(json["answer"], "map-local");
     }
 }

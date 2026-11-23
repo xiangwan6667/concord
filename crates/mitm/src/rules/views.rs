@@ -1,5 +1,5 @@
-use concord_config::mitm::MULTILINE;
 use concord_config::mitm::text::canonical_header;
+use concord_config::mitm::{DataType, MULTILINE};
 use http::header::HeaderMap;
 
 use super::{BodyAction, BodyRewrite, HeaderEdit, HeaderRewrite, MapLocal, UrlRewrite};
@@ -12,6 +12,17 @@ use crate::view::{
 
 fn source(pattern: &Pattern) -> String {
     pattern.source().to_string()
+}
+
+fn header_text(value: &http::HeaderValue) -> String {
+    String::from_utf8_lossy(value.as_bytes()).into_owned()
+}
+
+fn body_regex(pattern: &Pattern) -> &str {
+    pattern
+        .source()
+        .strip_prefix(MULTILINE)
+        .unwrap_or(pattern.source())
 }
 
 impl HeadConditions {
@@ -27,7 +38,7 @@ impl UrlRewrite {
     pub(crate) fn view(&self) -> LineView {
         LineView::UrlRewrite(UrlRewriteView {
             pattern: source(&self.pattern),
-            action: self.action.name(),
+            action: self.action,
             replacement: (!self.action.rejects()).then(|| self.replacement.clone()),
             request_head: self.head.as_ref().map(source),
         })
@@ -42,41 +53,50 @@ impl HeaderRewrite {
             pattern: source(&self.pattern),
             request_head,
             response_head,
-            action: "",
+            action: self.edit.action(),
             name: None,
             value: None,
             regex: None,
             replacement: None,
         };
-        let value =
-            |value: &http::HeaderValue| String::from_utf8_lossy(value.as_bytes()).into_owned();
         match &self.edit {
             HeaderEdit::Add(name, text) | HeaderEdit::Replace(name, text) => {
-                view.action = if matches!(self.edit, HeaderEdit::Add(..)) {
-                    "header-add"
-                } else {
-                    "header-replace"
-                };
                 view.name = Some(canonical_header(name.as_str()));
-                view.value = Some(value(text));
+                view.value = Some(header_text(text));
             }
-            HeaderEdit::Del(name) => {
-                view.action = "header-del";
-                view.name = Some(canonical_header(name.as_str()));
-            }
+            HeaderEdit::Del(name) => view.name = Some(canonical_header(name.as_str())),
             HeaderEdit::ReplaceRegex(name, regex, replacement) => {
-                view.action = "header-replace-regex";
                 view.name = Some(canonical_header(name.as_str()));
                 view.regex = Some(source(regex));
                 view.replacement = Some(replacement.clone());
             }
             HeaderEdit::Text(regex, replacement) => {
-                view.action = "header-text-replace";
                 view.regex = Some(source(regex));
                 view.replacement = Some(replacement.clone());
             }
         }
         LineView::HeaderRewrite(view)
+    }
+
+    /// The edit as its line writes it after the URL pattern, for the capture's action detail.
+    pub(crate) fn note(&self) -> String {
+        let keyword = self.edit.action().name();
+        match &self.edit {
+            HeaderEdit::Add(name, text) | HeaderEdit::Replace(name, text) => format!(
+                "{keyword} {} {}",
+                canonical_header(name.as_str()),
+                header_text(text)
+            ),
+            HeaderEdit::Del(name) => format!("{keyword} {}", canonical_header(name.as_str())),
+            HeaderEdit::ReplaceRegex(name, regex, replacement) => format!(
+                "{keyword} {} {} {replacement}",
+                canonical_header(name.as_str()),
+                regex.source()
+            ),
+            HeaderEdit::Text(regex, replacement) => {
+                format!("{keyword} {} {replacement}", regex.source())
+            }
+        }
     }
 }
 
@@ -88,12 +108,7 @@ impl BodyRewrite {
                 pairs
                     .iter()
                     .map(|pair| BodyReplacementView {
-                        regex: pair
-                            .pattern
-                            .source()
-                            .strip_prefix(MULTILINE)
-                            .unwrap_or(pair.pattern.source())
-                            .to_string(),
+                        regex: body_regex(&pair.pattern).to_string(),
                         replacement: pair.with.clone(),
                     })
                     .collect(),
@@ -110,13 +125,26 @@ impl BodyRewrite {
             jq,
         })
     }
+
+    /// The rewrite as its line writes it after the URL pattern, a jq one led by `jq`, for the
+    /// capture's action detail.
+    pub(crate) fn note(&self) -> String {
+        match &self.action {
+            BodyAction::Replace(pairs) => pairs
+                .iter()
+                .map(|pair| format!("{} {}", body_regex(&pair.pattern), pair.with))
+                .collect::<Vec<_>>()
+                .join(" "),
+            BodyAction::Jq(jq) => format!("jq {}", jq.code()),
+        }
+    }
 }
 
 /// `data_type` and `data` as the line gave them; `header` holds the line's own headers, without
 /// the content type the data implies.
 pub(super) fn map_local_view(
     rule: &MapLocal,
-    data_type: &'static str,
+    data_type: DataType,
     data: &str,
     request: bool,
     header: &HeaderMap,

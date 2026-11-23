@@ -3,6 +3,7 @@
     reason = "the peers here stand for the outside world, not the core's own sockets"
 )]
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,11 +17,11 @@ use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
-use concord_test_support::free_port;
+use concord_test_support::{free_port, port_to_bind_later};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -99,6 +100,17 @@ async fn next<E: Send + 'static>(events: &mut EventStream<E>) -> E {
     match timeout(PATIENCE, events.next()).await {
         Ok(Some(Delivery::Event { data, .. })) => data,
         other => panic!("no event arrived: {:?}", other.map(|item| item.is_some())),
+    }
+}
+
+/// A query's id is taken just before it is published, so two queries that finish together can
+/// reach `dns.watch` out of id order.
+async fn see_queries(events: &mut EventStream<DnsEntry>, seen: &mut Vec<DnsEntry>, ids: &[u64]) {
+    while !ids
+        .iter()
+        .all(|id| seen.iter().any(|entry| entry.id == *id))
+    {
+        seen.push(next(events).await);
     }
 }
 
@@ -356,6 +368,27 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_set_that_does_not_compile_names_its_reason() {
+    let rig = Rig::new().await;
+    let rules = rig.home.join("providers").join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("broken.mrs"), [0x28, 0xb5, 0x2f, 0xfd, 0, 0]).unwrap();
+    let error = rig
+        .control
+        .rule_set_compile(RuleSetCompileParams {
+            name: "broken.mrs".to_string(),
+            url: None,
+        })
+        .await
+        .unwrap_err();
+    let ErrorData::Rejected { reason, .. } = error.data else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason.as_deref(), Some("rule_set_invalid"));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_file_is_not_found_and_not_a_bare_message() {
     let rig = Rig::new().await;
     let error = rig
@@ -519,7 +552,7 @@ async fn each_provider_reports_loaded_after_the_apply_has_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_start_opens_the_port_and_an_apply_alone_does_not() {
     let rig = Rig::new().await;
-    let port = free_port();
+    let port = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
     assert!(
@@ -568,7 +601,7 @@ async fn a_port_that_cannot_be_bound_is_a_fault_in_the_engine_state_until_it_bin
     drop(taken);
     rig.control
         .config_patch(ConfigPatchParams {
-            mixed_port: Some(free_port()),
+            mixed_port: Some(port_to_bind_later()),
             ..Default::default()
         })
         .await
@@ -916,6 +949,81 @@ async fn a_pick_moves_the_route_and_the_watchers_hear_about_it_only_while_they_w
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
+    let rig = Rig::new().await;
+    let mixed = port_to_bind_later();
+    let target = hanging_server().await;
+    rig.write_config(&format!(
+        "mixed-port: {mixed}\nauthentication:\n  - user:pass\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    let controller = format!("127.0.0.1:{}", port_to_bind_later());
+    rig.apply_with(ConfigApplyParams {
+        host: Some(HostSettings {
+            external_controller: Some(controller.clone()),
+            secret: Some("s3cret".into()),
+            host_credential: Some("host:key".into()),
+            ..HostSettings::default()
+        }),
+        ..ConfigApplyParams::default()
+    })
+    .await
+    .unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+
+    let settings = rig.control.external_controller().borrow().clone();
+    assert_eq!(
+        (settings.address.as_str(), settings.secret.as_str()),
+        (controller.as_str(), "s3cret")
+    );
+    let (own, guess) = ("Basic aG9zdDprZXk=", "Basic aG9zdDpndWVzcw==");
+    assert!(
+        connect_as(mixed, target, own)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    rig.apply().await.unwrap();
+    assert_eq!(
+        rig.control.external_controller().borrow().address,
+        controller,
+        "an apply without host settings keeps them"
+    );
+    assert!(
+        connect_as(mixed, target, own)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        !connect_as(mixed, target, guess)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    rig.finish().await;
+}
+
+async fn connect_as(proxy: u16, target: u16, authorization: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{target} HTTP/1.1\r\nHost: 127.0.0.1:{target}\r\n\
+                 Proxy-Authorization: {authorization}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).await.is_ok() {
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_that_moves_the_mode_moves_the_route_stamp() {
     let rig = Rig::new().await;
     rig.write_config("rules:\n  - MATCH,DIRECT\n");
@@ -1021,6 +1129,24 @@ async fn the_traffic_stream_ticks_on_its_interval_and_totals_start_at_the_snapsh
     rig.finish().await;
 }
 
+async fn echo_target() -> u16 {
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = target.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 256];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 || stream.write_all(&buffer[..count]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
 async fn through_the_proxy(proxy: u16, target: u16) -> TcpStream {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
         .await
@@ -1049,24 +1175,11 @@ async fn through_the_proxy(proxy: u16, target: u16) -> TcpStream {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connections_arrive_as_a_snapshot_then_opens_counters_and_closes() {
     let rig = Rig::new().await;
-    let proxy = free_port();
+    let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
     rig.control.engine_start(Empty::default()).await.unwrap();
-    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = target.accept().await {
-            tokio::spawn(async move {
-                let mut buffer = [0u8; 256];
-                while let Ok(count) = stream.read(&mut buffer).await {
-                    if count == 0 || stream.write_all(&buffer[..count]).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
+    let target_port = echo_target().await;
 
     let mut first = through_the_proxy(proxy, target_port).await;
     for _ in 0..100 {
@@ -1140,6 +1253,616 @@ async fn connections_arrive_as_a_snapshot_then_opens_counters_and_closes() {
     );
     drop(watch);
     assert_eq!(rig.bus.subscribers(), 0);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_connection_brings_its_final_totals_to_a_watch_without_counters() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let target_port = echo_target().await;
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams {
+            counters: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut stream = through_the_proxy(proxy, target_port).await;
+    let opened = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let id = opened.opened[0].id;
+    stream.write_all(b"ping-pong").await.unwrap();
+    let mut echoed = [0u8; 9];
+    stream.read_exact(&mut echoed).await.unwrap();
+    stream.shutdown().await.unwrap();
+    drop(stream);
+
+    let closed = eventually(&mut watch.events, |delta| delta.closed.contains(&id)).await;
+    let totals = closed
+        .counters
+        .iter()
+        .find(|counter| counter.id == id)
+        .expect("a close comes with its totals");
+    assert_eq!(
+        (totals.upload, totals.download),
+        (9, 9),
+        "the tunnelled bytes, the CONNECT exchange left out"
+    );
+    assert!(
+        closed
+            .counters
+            .iter()
+            .all(|counter| closed.closed.contains(&counter.id)),
+        "without counters only closes carry totals: {closed:?}"
+    );
+    drop(watch);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_with_counters_hears_none_for_a_connection_after_its_close() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let target_port = echo_target().await;
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let mut stream = through_the_proxy(proxy, target_port).await;
+    let opened = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let id = opened.opened[0].id;
+    let mut echoed = [0u8; 9];
+    stream.write_all(b"ping-pong").await.unwrap();
+    stream.read_exact(&mut echoed).await.unwrap();
+    let counted = |delta: &ConnectionDelta, totals: (u64, u64)| {
+        delta
+            .counters
+            .iter()
+            .any(|counter| counter.id == id && (counter.upload, counter.download) == totals)
+    };
+    eventually(&mut watch.events, |delta| counted(delta, (9, 9))).await;
+    stream.write_all(b"more").await.unwrap();
+    stream.read_exact(&mut echoed[..4]).await.unwrap();
+    stream.shutdown().await.unwrap();
+    drop(stream);
+
+    let closed = eventually(&mut watch.events, |delta| delta.closed.contains(&id)).await;
+    assert!(counted(&closed, (13, 13)), "{closed:?}");
+    let after = timeout(Duration::from_millis(2500), async {
+        loop {
+            let delta = next(&mut watch.events).await;
+            if delta.counters.iter().any(|counter| counter.id == id) {
+                return delta;
+            }
+        }
+    })
+    .await;
+    assert!(after.is_err(), "counters after the close: {after:?}");
+    drop(watch);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_dial_is_watched_as_a_connection_that_opens_and_closes_with_why() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let nobody = free_port();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+        .await
+        .unwrap();
+    stream
+        .write_all(format!("CONNECT 127.0.0.1:{nobody} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let delta = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let failed = &delta.opened[0];
+    assert_eq!(failed.destination_port, nobody);
+    assert_eq!(failed.chains, ["DIRECT"]);
+    let failure = failed.failure.as_ref().expect("a failed dial says why");
+    assert_eq!(failure.kind, ConnectionFailureKind::Refused, "{failure:?}");
+    assert!(!failure.message.is_empty());
+    assert_eq!(
+        delta.closed,
+        [failed.id],
+        "it closes in the delta it opens in"
+    );
+    let totals = delta
+        .counters
+        .iter()
+        .find(|counter| counter.id == failed.id);
+    assert_eq!(
+        totals.map(|counter| (counter.upload, counter.download)),
+        Some((0, 0))
+    );
+
+    let later = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+    assert!(
+        later.snapshot.as_ref().unwrap().connections.is_empty(),
+        "a failed dial is never listed as open"
+    );
+    drop((watch, later, stream));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_connection_says_which_side_ended_it_or_that_the_core_did() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = server.local_addr().unwrap().port();
+
+    for expected in [
+        ConnectionEndReason::Local,
+        ConnectionEndReason::Remote,
+        ConnectionEndReason::Core,
+    ] {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+            .await
+            .unwrap();
+        client
+            .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = [0u8; 39];
+        client.read_exact(&mut answer).await.unwrap();
+        let (mut far, _) = server.accept().await.unwrap();
+        let delta = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+        let id = delta.opened[0].id;
+        match expected {
+            ConnectionEndReason::Local => {
+                client.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                far.read_to_end(&mut rest).await.unwrap();
+                drop(far);
+            }
+            ConnectionEndReason::Remote => {
+                far.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                client.shutdown().await.unwrap();
+            }
+            _ => {
+                rig.control
+                    .connection_close(ConnectionCloseParams {
+                        ids: Some(vec![id]),
+                        all: false,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        let closed = eventually(&mut watch.events, |delta| delta.closed.contains(&id)).await;
+        let end = closed.ended.iter().find(|end| end.id == id).unwrap();
+        assert_eq!(end.reason, expected);
+        assert!(end.ended_at >= delta.opened[0].start);
+        drop(client);
+    }
+    drop(watch);
+    rig.finish().await;
+}
+
+/// `mapped.test` gets 198.51.100.7, any other A query 127.0.0.1, any other type nothing.
+async fn answer_names(socket: UdpSocket) {
+    let mut buf = [0u8; 512];
+    while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+        let query = &buf[..len];
+        let mut name = Vec::new();
+        let mut end = 12;
+        while end < len && query[end] != 0 {
+            let label = usize::from(query[end]);
+            name.push(
+                String::from_utf8_lossy(&query[end + 1..(end + 1 + label).min(len)]).into_owned(),
+            );
+            end += 1 + label;
+        }
+        let Some(question) = query.get(12..end + 5) else {
+            continue;
+        };
+        let is_a = question[question.len() - 4..question.len() - 2] == [0, 1];
+        let address = if name.join(".") == "mapped.test" {
+            [198, 51, 100, 7]
+        } else {
+            [127, 0, 0, 1]
+        };
+        let mut reply = query[..2].to_vec();
+        reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
+        reply.extend_from_slice(question);
+        if is_a {
+            reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            reply.extend_from_slice(&address);
+        }
+        let _ = socket.send_to(&reply, from).await;
+    }
+}
+
+fn a_query(name: &str) -> Vec<u8> {
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).unwrap());
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    query
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lookup {
+    None,
+    ByRules,
+    ByDial,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_says_when_each_step_of_setting_it_up_happened() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let answering = tokio::spawn(answer_names(dns));
+    rig.write_config(&format!(
+        "mixed-port: {proxy}\ndns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:{dns_port}\nrules:\n  - DOMAIN,dial.test,DIRECT\n  - IP-CIDR,192.0.2.0/24,REJECT\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let mut held = Vec::new();
+    for (target, lookup) in [
+        ("127.0.0.1", Lookup::None),
+        ("dial.test", Lookup::ByDial),
+        ("rules.test", Lookup::ByRules),
+    ] {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+            .await
+            .unwrap();
+        client
+            .write_all(format!("CONNECT {target}:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = [0u8; 39];
+        client.read_exact(&mut answer).await.unwrap();
+        let (far, _) = server.accept().await.unwrap();
+        let delta = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+        let conn = &delta.opened[0];
+        let timing = conn
+            .timing
+            .clone()
+            .expect("a connection the core accepted is timed");
+        assert!(timing.accepted <= conn.start, "{target}: {timing:?}");
+        assert_eq!(
+            (timing.tls, timing.target_tls, timing.decrypted),
+            (None, None, None),
+            "{target}: DIRECT has no TLS of its own"
+        );
+        let order = match lookup {
+            Lookup::None => {
+                assert_eq!(timing.dns_start, None, "{target}: {timing:?}");
+                vec![
+                    timing.routed,
+                    timing.dial_start,
+                    timing.connected,
+                    timing.dial_end,
+                ]
+            }
+            Lookup::ByRules => vec![
+                timing.dns_start,
+                timing.dns_end,
+                timing.routed,
+                timing.dial_start,
+                timing.connected,
+                timing.dial_end,
+            ],
+            Lookup::ByDial => vec![
+                timing.routed,
+                timing.dial_start,
+                timing.dns_start,
+                timing.dns_end,
+                timing.connected,
+                timing.dial_end,
+            ],
+        };
+        assert!(order.iter().all(Option::is_some), "{target}: {timing:?}");
+        assert!(order.is_sorted(), "{target}: {timing:?}");
+        held.push((client, far));
+    }
+    drop((watch, held));
+    answering.abort();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_names_the_dns_queries_that_gave_out_its_address() {
+    let rig = Rig::new().await;
+    let (proxy, listen) = (port_to_bind_later(), port_to_bind_later());
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let answering = tokio::spawn(answer_names(dns));
+    rig.write_config(&format!(
+        "mixed-port: {proxy}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:{dns_port}\nrules:\n  - DOMAIN,dial.test,DIRECT\n  - IP-CIDR,198.51.100.0/24,REJECT\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut queries = rig
+        .control
+        .dns_watch(DnsWatchParams::default())
+        .await
+        .unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    client
+        .send_to(&a_query("mapped.test"), (Ipv4Addr::LOCALHOST, listen))
+        .await
+        .unwrap();
+    let mut reply = [0u8; 512];
+    timeout(Duration::from_secs(5), client.recv_from(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut seen: Vec<DnsEntry> = Vec::new();
+    let mut held = Vec::new();
+    for (target, asked) in [
+        ("rules.test", "rules.test"),
+        ("dial.test", "dial.test"),
+        ("198.51.100.7", "mapped.test"),
+        ("127.0.0.1", ""),
+    ] {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+            .await
+            .unwrap();
+        stream
+            .write_all(format!("CONNECT {target}:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let delta = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+        while !asked.is_empty() && !seen.iter().any(|entry| entry.domain == asked) {
+            seen.push(next(&mut queries.events).await);
+        }
+        let mut named = delta.opened[0].dns_queries.clone();
+        named.sort_unstable();
+        see_queries(&mut queries.events, &mut seen, &named).await;
+        let ids: Vec<u64> = seen
+            .iter()
+            .filter(|entry| entry.domain == asked)
+            .map(|entry| entry.id)
+            .collect();
+        assert!(ids.iter().all(|id| *id > 0), "{seen:?}");
+        assert_eq!(named, ids, "{target}: {seen:?}");
+        held.push(stream);
+    }
+    let initiators = |domain: &str| {
+        seen.iter()
+            .filter(|entry| entry.domain == domain)
+            .map(|entry| entry.initiator.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        initiators("mapped.test"),
+        ["app"],
+        "a client's query to listen"
+    );
+    assert!(initiators("rules.test").contains(&"rule"), "{seen:?}");
+    drop((watch, held));
+    answering.abort();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udp_flow_names_the_dns_queries_its_direct_dial_made() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let answering = tokio::spawn(answer_names(dns));
+    rig.write_config(&format!(
+        "mixed-port: {proxy}\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{dns_port}\nrules:\n  - DOMAIN,udp.test,DIRECT\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut queries = rig
+        .control
+        .dns_watch(DnsWatchParams::default())
+        .await
+        .unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+        .await
+        .unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    control.read_exact(&mut method).await.unwrap();
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    let relay = (
+        Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]),
+        u16::from_be_bytes([reply[8], reply[9]]),
+    );
+    let mut datagram = vec![0, 0, 0, 3, 8];
+    datagram.extend_from_slice(b"udp.test");
+    datagram.extend_from_slice(&port.to_be_bytes());
+    datagram.extend_from_slice(b"ping");
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    client.send_to(&datagram, relay).await.unwrap();
+    let mut got = [0u8; 16];
+    timeout(Duration::from_secs(5), target.recv_from(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let delta = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let conn = &delta.opened[0];
+    assert_eq!(conn.network, Network::Udp);
+    let mut named = conn.dns_queries.clone();
+    named.sort_unstable();
+    assert!(!named.is_empty(), "the DIRECT dial looked udp.test up");
+    let mut seen: Vec<DnsEntry> = Vec::new();
+    see_queries(&mut queries.events, &mut seen, &named).await;
+    let mut ids: Vec<u64> = seen
+        .iter()
+        .filter(|entry| entry.domain == "udp.test")
+        .map(|entry| entry.id)
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(named, ids, "{seen:?}");
+    drop((watch, control));
+    answering.abort();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    let (by_port, by_match) = (free_port(), free_port());
+    rig.write_config(&format!(
+        "mixed-port: {proxy}\nrules:\n  - DOMAIN,never.test,REJECT\n  - DST-PORT,{by_port},DIRECT\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let mut streams = Vec::new();
+    for port in [by_port, by_match] {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+            .await
+            .unwrap();
+        stream
+            .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let delta = eventually(&mut watch.events, |delta| {
+            delta
+                .opened
+                .iter()
+                .any(|conn| conn.destination_port == port)
+        })
+        .await;
+        let conn = delta
+            .opened
+            .iter()
+            .find(|conn| conn.destination_port == port)
+            .unwrap();
+        let expected = if port == by_port {
+            (1, "DstPort")
+        } else {
+            (2, "Match")
+        };
+        assert_eq!(
+            (conn.rule_index, conn.rule.as_str()),
+            (Some(expected.0), expected.1)
+        );
+        streams.push(stream);
+    }
+    let rules = rig.control.rule_list(Empty::default()).await.unwrap();
+    assert_eq!(
+        rules.rules[1].kind, "DstPort",
+        "the index points into rule.list"
+    );
+    drop((watch, streams));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failure() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!(
+        "mixed-port: {proxy}\nproxies:\n  - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: s, type: smart, proxies: [a, b], url: 'http://127.0.0.1:{}/', interval: 0}}\nrules:\n  - MATCH,s\n",
+        free_port(),
+        free_port(),
+        free_port()
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let nobody = free_port();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+        .await
+        .unwrap();
+    stream
+        .write_all(format!("CONNECT 127.0.0.1:{nobody} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let delta = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let mut failed: Vec<_> = delta.opened.clone();
+    while let Ok(Some(Delivery::Event { data, .. })) =
+        timeout(Duration::from_millis(1500), watch.events.next()).await
+    {
+        failed.extend(data.opened);
+    }
+    assert_eq!(
+        failed.len(),
+        1,
+        "one failure for the flow, not one per attempt"
+    );
+    assert_eq!(failed[0].chains, ["b", "s"], "the last member tried");
+    let failure = failed[0].failure.as_ref().expect("a failed dial says why");
+    assert_eq!(failure.kind, ConnectionFailureKind::Refused, "{failure:?}");
+    drop((watch, stream));
     rig.finish().await;
 }
 
@@ -1221,6 +1944,89 @@ async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
         closed.load(Ordering::SeqCst),
         "the test kept running after the stream was dropped"
     );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delay_run_still_dialing_ends_its_stream_when_the_core_shuts_down() {
+    let rig = Rig::new().await;
+    let silent = hanging_server().await;
+    rig.write_config(&format!(
+        "proxies:\n  - {{name: silent, type: socks5, server: 127.0.0.1, port: {silent}}}\n\
+         rules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    let mut run = rig
+        .control
+        .delay_run(DelayRunParams {
+            proxies: vec!["silent".into()],
+            url: Some("http://127.0.0.1:1/x".into()),
+            timeout: Some(30_000),
+            concurrency: None,
+            expected: None,
+            watch: WatchOptions::default(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    rig.engine.shutdown().await;
+    let drained = timeout(Duration::from_secs(2), async {
+        while run.events.next().await.is_some() {}
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "the run kept its stream open past the shutdown"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_run() {
+    let rig = Rig::new().await;
+    let port = port_to_bind_later();
+    let echo = concord_test_support::tcp_echo().await;
+    rig.write_config(&format!("mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.engine.shutdown().await;
+
+    rig.control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .unwrap();
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let mut stream = through_the_proxy(port, echo.port()).await;
+    stream.write_all(b"again").await.unwrap();
+    let mut echoed = [0u8; 5];
+    timeout(PATIENCE, stream.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"again");
+
+    let mut run = rig
+        .control
+        .delay_run(DelayRunParams {
+            proxies: vec!["DIRECT".into()],
+            url: Some("http://127.0.0.1:1/x".into()),
+            timeout: Some(1000),
+            concurrency: None,
+            expected: None,
+            watch: WatchOptions::default(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut run.events).await,
+        DelayRunEvent::Result { .. }
+    ));
+    assert!(matches!(next(&mut run.events).await, DelayRunEvent::Done));
     rig.finish().await;
 }
 
@@ -1324,6 +2130,38 @@ async fn the_profile_helpers_read_without_applying() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_capture_query_answers_in_its_typed_shape_and_refuses_a_page_of_none() {
+    let rig = Rig::new().await;
+    let answer = rig
+        .control
+        .mitm_query(MitmQueryParams {
+            facets: true,
+            rate_from: Some(0),
+            ..MitmQueryParams::default()
+        })
+        .await
+        .unwrap();
+    assert!(!answer.capturing);
+    assert!(answer.exchanges.is_empty() && answer.next.is_none());
+    assert_eq!((answer.held, answer.matched), (0, 0));
+    assert_eq!(answer.facets, Some(MitmFacets::default()));
+    assert_eq!(answer.rate, Some(Vec::new()));
+    let refused = rig
+        .control
+        .mitm_query(MitmQueryParams {
+            limit: Some(0),
+            ..MitmQueryParams::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused.data, ErrorData::InvalidParams { .. }),
+        "{refused:?}"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
     let rig = Rig::new().await;
     let unknown_connection = rig
@@ -1396,12 +2234,12 @@ async fn mitm_validate_answers_each_line_with_its_view_or_its_issue() {
     std::fs::create_dir_all(&resources).unwrap();
     std::fs::write(resources.join("a.js"), "$done({})").unwrap();
     let config = json!({
-        "hostname": ["a.com, bad host", "-*.b.com:8443"],
+        "hostname": ["a.test, bad host", "-*.b.test:8443"],
         "client-source-address": ["10.0.0.0/8"],
-        "url-rewrite": [r"^https://ad\.com _ reject", "(broken _ reject"],
-        "header-rewrite": [r"^https://a\.com header-del Cookie"],
-        "body-rewrite": [r"http-response-jq ^https://a\.com '.a'"],
-        "map-local": [r"^https://a\.com/m data-type=text data=ok"],
+        "url-rewrite": [r"^https://ad\.test _ reject", "(broken _ reject"],
+        "header-rewrite": [r"^https://a\.test header-del Cookie"],
+        "body-rewrite": [r"http-response-jq ^https://a\.test '.a'"],
+        "map-local": [r"^https://a\.test/m data-type=text data=ok"],
         "script": ["daily = type=cron, cronexp=0 8 * * *, script-path=a.js"],
     });
     let result = rig
@@ -1435,7 +2273,7 @@ async fn mitm_validate_answers_each_line_with_its_view_or_its_issue() {
         view("hostname", 0),
         Some(MitmLineView::Hosts(MitmHosts {
             entries: vec![MitmHostEntry {
-                host: "a.com".into(),
+                host: "a.test".into(),
                 port: None,
                 exclude: false,
             }],
@@ -1478,5 +2316,145 @@ async fn mitm_validate_answers_each_line_with_its_view_or_its_issue() {
         view("script", 0),
         Some(MitmLineView::Script(MitmScript { kind: MitmScriptKind::Cron, ref name, .. })) if name == "daily"
     ));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_module_read_shows_each_module_line_by_its_line() {
+    let rig = Rig::new().await;
+    let text = r#"#!name=Sample
+#!arguments=host:a.test
+[General]
+force-http-engine-hosts = %APPEND% plain.test
+[MITM]
+hostname = %APPEND% {{{host}}}
+[Rule]
+AND,((URL-REGEX,"^https?://a\.test/x{1,2}"),(USER-AGENT,Foo*)),REJECT
+FINAL,DIRECT
+[URL Rewrite]
+^https://a\.test/ad _ reject
+(broken _ reject
+[Script]
+s = type=http-response,pattern=^https://a\.test,script-path=https://cdn.test/s.js
+[Panel]
+p = title=x
+"#;
+    let view = rig
+        .control
+        .mitm_read_module(MitmModuleReadParams {
+            text: text.to_string(),
+            arguments: BTreeMap::from([("host".to_string(), "b.test".to_string())]),
+            attachments: BTreeMap::new(),
+            language: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.format, MitmModuleFormat::Surge);
+    assert_eq!(view.meta.name.as_deref(), Some("Sample"));
+    assert_eq!(view.arguments[0].default, "a.test");
+    assert!(matches!(
+        &view.views["hostname"][0],
+        MitmLineEntry { index: 6, view: MitmLineView::Hosts(MitmHosts { entries }) } if entries[0].host == "b.test"
+    ));
+    assert_eq!(view.views["force-http-hostname"][0].index, 4);
+    assert_eq!(view.rules.len(), 1);
+    assert_eq!(view.rules[0].line, 8);
+    assert_eq!(
+        view.rules[0].rule,
+        r"AND,((URL-REGEX,^https?://a\.test/x{1,2}),(USER-AGENT,Foo*))"
+    );
+    assert_eq!(
+        view.rules[0].policy,
+        MitmModulePolicy::Builtin("REJECT".into())
+    );
+    assert_eq!(view.views["url-rewrite"][0].index, 11);
+    assert_eq!(view.issues["url-rewrite"][0].index, 12);
+    assert_eq!(view.issues["script"][0].kind, MitmIssueKind::Resource);
+    assert_eq!(view.resources[0].url, "https://cdn.test/s.js");
+    assert_eq!(view.resources[0].lines, [14]);
+    assert_eq!(view.declared_scripts, [14]);
+    let ignored: Vec<(u32, MitmIgnoreReason)> = view
+        .ignored
+        .iter()
+        .map(|line| (line.line, line.reason))
+        .collect();
+    assert_eq!(
+        ignored,
+        [
+            (9, MitmIgnoreReason::FinalRule),
+            (16, MitmIgnoreReason::AppOnly)
+        ]
+    );
+    assert_eq!(view.ignored[0].text, "FINAL,DIRECT");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_module_status_answers_each_module_and_its_files() {
+    let rig = Rig::new().await;
+    rig.write_config(
+        r#"
+mitm:
+  enable: true
+  module-policy: {PROXY: DIRECT}
+  modules:
+    - name: sample
+      text: |
+        [Rule]
+        DOMAIN,ad.test,PROXY
+        DOMAIN,b.test,Nowhere
+        [Script]
+        s = type=http-response,pattern=^https://a\.test,script-path=http://127.0.0.1:1/s.js
+    - {name: gone, path: modules/gone.sgmodule}
+rules:
+  - MATCH,DIRECT
+"#,
+    );
+    rig.apply().await.unwrap();
+    let failed = |list: &MitmModuleStatusList| {
+        list.modules[0].resources[0].state == MitmResourceState::Failed
+    };
+    let mut status = rig.control.mitm_module_status(Empty {}).await.unwrap();
+    for _ in 0..100 {
+        if failed(&status) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        status = rig.control.mitm_module_status(Empty {}).await.unwrap();
+    }
+    let [sample, gone] = &status.modules[..] else {
+        panic!("{status:?}");
+    };
+    assert!(sample.in_force);
+    assert_eq!(sample.refused_rules.len(), 1);
+    assert_eq!(sample.refused_rules[0].line, 3);
+    let script = &sample.resources[0];
+    assert_eq!(script.url, "http://127.0.0.1:1/s.js");
+    assert_eq!(script.state, MitmResourceState::Failed, "{script:?}");
+    assert_eq!(
+        script.error.as_ref().unwrap().reason,
+        MitmFetchFailureReason::Connection
+    );
+    assert!(!gone.in_force);
+    assert!(matches!(
+        gone.problem,
+        Some(MitmModuleProblem::Unreadable { .. })
+    ));
+
+    rig.control
+        .mitm_fetch_module(MitmFetchModuleParams { name: None })
+        .await
+        .unwrap();
+    let unknown = rig
+        .control
+        .mitm_fetch_module(MitmFetchModuleParams {
+            name: Some("nope".to_string()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.message.contains("no module named nope"),
+        "{unknown:?}"
+    );
     rig.finish().await;
 }

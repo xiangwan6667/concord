@@ -97,6 +97,83 @@ async fn receive_lifetimes_retire_on_unestablished_cancel_and_shutdown() {
     }
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn segments_taken_without_transmit_room_are_acked_once_room_returns() {
+    let mut link = Link::new(0, 0);
+    let (client_addr, server_addr) = addrs();
+    let _client = link
+        .client
+        .connect(client_addr, server_addr, Congestion::Cubic)
+        .unwrap();
+    drive(&mut link, |l| l.accepted.len() == 1, 10).await;
+    let mut server = link.accepted.pop().unwrap();
+    server.write_all(&[7; 4000]).await.unwrap();
+    link.server.poll(&mut link.to_client);
+    let data = std::mem::take(&mut link.to_client.packets);
+    assert!(!data.is_empty());
+
+    link.to_server.limit = Some(0);
+    for packet in &data {
+        link.deliver(false, packet);
+    }
+    link.client.poll(&mut link.to_server);
+    assert!(link.to_server.packets.is_empty(), "no room, so no ACK yet");
+    link.to_server.limit = None;
+    tokio::time::advance(Duration::from_millis(250)).await;
+    link.client.poll(&mut link.to_server);
+    let acks = std::mem::take(&mut link.to_server.packets);
+    assert!(!acks.is_empty(), "the owed ACK goes out with the next turn");
+
+    link.to_client.limit = Some(0);
+    for packet in &acks {
+        link.deliver(true, packet);
+    }
+    link.to_client.limit = None;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    link.server.poll(&mut link.to_client);
+    assert!(
+        link.to_client.packets.is_empty(),
+        "an ACK read without room still released the data, so nothing is retransmitted"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn waiting_connections_all_send_when_passes_without_room_alternate_with_passes_with_room() {
+    let mut link = Link::new(0, 0);
+    let (first, server_addr) = addrs();
+    let mut clients = Vec::new();
+    for port in 0..4 {
+        let local = SocketAddr::new(first.ip(), first.port() + port);
+        clients.push(
+            link.client
+                .connect(local, server_addr, Congestion::Cubic)
+                .unwrap(),
+        );
+    }
+    drive(&mut link, |l| l.accepted.len() == 4, 10).await;
+    for stream in &mut link.accepted {
+        stream.write_all(&[7; 20_000]).await.unwrap();
+    }
+    for pass in 0..16 {
+        let queued = link.to_client.packets.len();
+        link.to_client.limit = Some(queued + if pass % 2 == 0 { 2 } else { 0 });
+        link.server.poll(&mut link.to_client);
+    }
+    let mut data_to = std::collections::HashMap::<u16, usize>::new();
+    for packet in &link.to_client.packets {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("bad packet");
+        };
+        let seg = parse_tcp(view.l4).unwrap();
+        if !seg.payload.is_empty() {
+            *data_to.entry(seg.dst_port).or_default() += 1;
+        }
+    }
+    let mut counts: Vec<_> = data_to.into_iter().collect();
+    counts.sort_unstable();
+    assert_eq!(counts.len(), 4, "packets per client port: {counts:?}");
+}
+
 #[derive(Default)]
 struct Wire {
     packets: Vec<Vec<u8>>,
@@ -253,6 +330,7 @@ struct Link {
     delivered: Vec<(bool, Vec<u8>)>,
     /// Hands the server each step's segments as one batch, as the TUN driver does.
     batched: bool,
+    congestion: Congestion,
 }
 
 impl Link {
@@ -269,6 +347,22 @@ impl Link {
             accepted: Vec::new(),
             delivered: Vec::new(),
             batched: false,
+            congestion: Congestion::Cubic,
+        }
+    }
+
+    /// Both ends run `congestion`, the server as the TUN's stack does from its configuration.
+    fn with_congestion(
+        loss_per_mille: u64,
+        reorder_per_mille: u64,
+        congestion: Congestion,
+    ) -> Link {
+        let mut config = StackConfig::default();
+        config.tcp.congestion = congestion;
+        Link {
+            server: TcpStack::new(config),
+            congestion,
+            ..Link::new(loss_per_mille, reorder_per_mille)
         }
     }
 
@@ -410,7 +504,7 @@ async fn transfer_with(mut link: Link, len: usize) -> Link {
     let (client_addr, server_addr) = addrs();
     let client = link
         .client
-        .connect(client_addr, server_addr, Congestion::Cubic)
+        .connect(client_addr, server_addr, link.congestion)
         .unwrap();
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
     let server = link.accepted.pop().unwrap();
@@ -476,7 +570,7 @@ async fn a_sender_hands_the_device_frames_of_several_segments() {
         .connect(client_addr, server_addr, Congestion::Cubic)
         .unwrap();
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
-    client.write_all(&pattern(256 << 10, 3)).await.unwrap();
+    client.write_all(&pattern(64 << 10, 3)).await.unwrap();
     let before = link.to_server.packets.len();
     link.client.poll(&mut link.to_server);
     let sizes = payloads(&link.to_server)[before..].to_vec();
@@ -515,6 +609,29 @@ async fn a_lost_segment_resent_while_its_sender_holds_out_of_order_data_fits_the
 #[tokio::test(flavor = "current_thread")]
 async fn transfer_survives_heavy_loss() {
     transfer(100, 0, 256 << 10).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bbr_moves_bulk_both_ways_and_closes() {
+    transfer_with(Link::with_congestion(0, 0, Congestion::Bbr), 3 << 20).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bbr_survives_loss_and_reordering() {
+    transfer_with(Link::with_congestion(20, 20, Congestion::Bbr), 1 << 20).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bbr_survives_heavy_loss() {
+    transfer_with(Link::with_congestion(100, 0, Congestion::Bbr), 256 << 10).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bbr_paces_frames_the_device_segments_through_loss() {
+    let mut link = Link::with_congestion(20, 20, Congestion::Bbr);
+    link.to_server.segment_limit = 64 << 10;
+    link.to_client.segment_limit = 64 << 10;
+    transfer_with(link, 2 << 20).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -732,7 +849,7 @@ async fn attached_until_both_sides_close(batched: bool) {
     let mut server = link.accepted.pop().unwrap();
     let (near, mut far) = concord_test_support::tcp_pair().await;
     let mut attached = server
-        .attach(near)
+        .attach_owned(&mut Some(near.into()))
         .expect("a fresh connection takes a socket");
 
     let up = pattern(700_000, 5);
@@ -795,21 +912,17 @@ async fn run_for(link: &mut Link, time: Duration) {
     }
 }
 
-async fn socket_pair(buffer: Option<usize>) -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+async fn small_buffer_pair(size: usize) -> (tokio::net::TcpStream, tokio::net::TcpStream) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    if let Some(size) = buffer {
-        socket2::SockRef::from(&listener)
-            .set_recv_buffer_size(size)
-            .unwrap();
-    }
+    socket2::SockRef::from(&listener)
+        .set_recv_buffer_size(size)
+        .unwrap();
     #[allow(clippy::disallowed_methods, reason = "a loopback test pair")]
     let connecting = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
     let (near, (far, _)) = tokio::try_join!(connecting, listener.accept()).unwrap();
-    if let Some(size) = buffer {
-        socket2::SockRef::from(&near)
-            .set_send_buffer_size(size)
-            .unwrap();
-    }
+    socket2::SockRef::from(&near)
+        .set_send_buffer_size(size)
+        .unwrap();
     (near, far)
 }
 
@@ -908,7 +1021,7 @@ async fn an_owned_attachment_keeps_its_ticket_until_the_engine_closes_the_socket
         .unwrap();
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
     let mut server = link.accepted.pop().unwrap();
-    let (near, mut far) = socket_pair(None).await;
+    let (near, mut far) = concord_test_support::tcp_pair().await;
     let dropped = Arc::<AtomicUsize>::default();
     let mut socket = Some(OwnedTcp::new(
         near,
@@ -941,7 +1054,7 @@ async fn refusing_an_owned_socket_after_reset_preserves_its_ticket_and_payload()
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
     let mut server = link.accepted.pop().unwrap();
     link.server.shutdown();
-    let (near, mut far) = socket_pair(None).await;
+    let (near, mut far) = concord_test_support::tcp_pair().await;
     let dropped = Arc::<AtomicUsize>::default();
     let mut socket = Some(OwnedTcp::new(
         near,
@@ -977,8 +1090,8 @@ async fn a_socket_handed_over_as_the_connection_resets_is_released() {
     for _ in 0..20 {
         link.step();
     }
-    let (near, _far) = socket_pair(None).await;
-    let mut attached = server.attach(near).unwrap();
+    let (near, _far) = concord_test_support::tcp_pair().await;
+    let mut attached = server.attach_owned(&mut Some(near.into())).unwrap();
     drop(client);
     link.client.poll(&mut link.to_server);
     hand_over(&mut link, true);
@@ -1014,8 +1127,8 @@ async fn closed_still_delivers(batched: bool) {
         .unwrap();
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
     let mut server = link.accepted.pop().unwrap();
-    let (near, mut far) = socket_pair(Some(4096)).await;
-    let mut attached = server.attach(near).unwrap();
+    let (near, mut far) = small_buffer_pair(4096).await;
+    let mut attached = server.attach_owned(&mut Some(near.into())).unwrap();
     let up = pattern(250_000, 7);
     let (sent_tx, mut sent) = tokio::sync::oneshot::channel();
     {
@@ -1305,8 +1418,8 @@ async fn a_fin_batched_with_payload_reaches_the_socket_after_it() {
         .unwrap();
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
     let mut server = link.accepted.pop().unwrap();
-    let (near, mut far) = socket_pair(None).await;
-    let _attached = server.attach(near).unwrap();
+    let (near, mut far) = concord_test_support::tcp_pair().await;
+    let _attached = server.attach_owned(&mut Some(near.into())).unwrap();
     link.server.poll(&mut link.to_client);
     let up = pattern(3000, 9);
     client.write_all(&up).await.unwrap();
@@ -1333,7 +1446,7 @@ async fn a_fin_batched_with_payload_reaches_the_socket_after_it() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_gather_holds_no_more_than_its_socket_can_take() {
-    let (near, _far) = socket_pair(Some(32 * 1024)).await;
+    let (near, _far) = small_buffer_pair(32 * 1024).await;
     let room = concord_platform::send_space(&near).unwrap();
     let near = crate::attach::Socket::Tokio(near.into());
     let frame = vec![0u8; 4096];

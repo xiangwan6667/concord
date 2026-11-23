@@ -97,6 +97,11 @@ dto! {
         pub delay_test_timeout: i64,
         #[serde(default)]
         pub mitm_capture: bool,
+        /// The fingerprint of the CA the host has just found the device trusting, empty when it
+        /// trusts none. While the profile pins a `ca-fingerprint`, TLS is decrypted only when
+        /// this agrees with it. Absent leaves the profile's choice alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mitm_trusted_ca: Option<String>,
     }
 
     #[derive(Default)]
@@ -112,6 +117,24 @@ dto! {
         pub selection: BTreeMap<String, String>,
         #[serde(default)]
         pub options: Options,
+        /// Applied with the profile, so a core a host started without patching it holds them
+        /// from its first connection on. Absent keeps what is in force, as a patch does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub host: Option<HostSettings>,
+    }
+
+    /// The settings only a host gives a core it drives; each means what the field of the
+    /// same name in `ConfigPatchParams` means, and an absent one keeps the value in force.
+    #[derive(Default)]
+    pub struct HostSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub external_controller: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub external_controller_cors: Option<ControllerCorsPatch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub host_credential: Option<String>,
     }
 
     /// One rule of the main list in force, in match order.
@@ -189,6 +212,12 @@ dto! {
         /// `user:password` lines.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub authentication: Option<Vec<String>>,
+        /// The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS
+        /// listeners over loopback. It passes `authentication`, names no `in-user`, and MITM
+        /// never takes those connections. Empty, or without a user or a password, clears it; a
+        /// config apply keeps it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub host_credential: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub geo_auto_update: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,10 +266,8 @@ dto! {
     pub struct ProfileInspect {
         pub config: Json,
         pub digest: String,
-        #[serde(alias = "match-rules")]
         pub match_rules: Vec<String>,
         pub proxies: u64,
-        #[serde(alias = "proxy-groups")]
         pub proxy_groups: u64,
         pub rules: u64,
     }
@@ -253,7 +280,6 @@ dto! {
 
     pub struct ProfileOutbounds {
         pub proxies: Vec<OutboundRef>,
-        #[serde(alias = "proxy-groups")]
         pub proxy_groups: Vec<OutboundRef>,
     }
 

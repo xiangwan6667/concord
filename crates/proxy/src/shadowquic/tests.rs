@@ -16,6 +16,7 @@ use concord_common::sync::lock;
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_quic::{BbrProfile, DatagramHub, ObfsSpec, SwitchFactory};
 use concord_tls::{TlsOptions, TrustStore};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,7 +27,7 @@ use super::{Settings, ShadowQuic, Shared, controller};
 use crate::addr_codec::SOCKS;
 use crate::ctx::BuildCtx;
 use crate::node::Egress;
-use crate::quic::{BbrProfile, Crypto, DatagramHub, ObfsSpec, QuicLink, SwitchFactory};
+use crate::quic::{Crypto, QuicLink};
 use crate::testing::{HeldLookup, quic_server, test_env};
 
 type Routes = Arc<Mutex<HashMap<u16, (Arc<UdpSocket>, SocketAddr)>>>;
@@ -231,7 +232,11 @@ fn client_link(port: u16) -> QuicLink {
     };
     let tls = concord_tls::quic_client_config(&options, TrustStore::new(b"", Vec::new()), &["h3"])
         .unwrap();
-    let controllers = SwitchFactory::new(controller("", 32, BbrProfile::Standard));
+    let controllers = SwitchFactory::new(controller(
+        "",
+        concord_quic::bbr_window(0),
+        BbrProfile::Standard,
+    ));
     let mut link = QuicLink {
         tasks: Default::default(),
         egress: Egress::new("sq", &Default::default()),
@@ -258,7 +263,11 @@ fn outbound(port: u16, settings: Settings) -> ShadowQuic {
         ),
         link: client_link(port),
         settings,
-        controllers: SwitchFactory::new(controller("", 32, BbrProfile::Standard)),
+        controllers: SwitchFactory::new(controller(
+            "",
+            concord_quic::bbr_window(0),
+            BbrProfile::Standard,
+        )),
         current: crate::session_slot::SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
     }
@@ -269,7 +278,7 @@ fn plain() -> Settings {
         over_stream: false,
         up: 0,
         down: 0,
-        cwnd: 32,
+        bbr_window: concord_quic::bbr_window(0),
         profile: BbrProfile::Standard,
     }
 }

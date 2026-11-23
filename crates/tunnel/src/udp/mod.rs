@@ -15,7 +15,8 @@ use concord_common::addr::unmap;
 use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, send_packet};
 use concord_common::sync::{lock, read, write};
 use concord_common::{
-    Address, DialCx, FlowMeta, Initiator, Outbound, PacketBuf, UdpFlow, UdpPayload, UdpReply,
+    Address, ConnEnd, ConnStep, DialCx, EndReason, FlowMeta, Initiator, Outbound, PacketBuf,
+    UdpFlow, UdpPayload, UdpReply,
 };
 use concord_group::Touch;
 use dashmap::DashMap;
@@ -29,14 +30,16 @@ use self::batch::{
 };
 pub(crate) use self::nat::{UdpNat, handle};
 use self::recv::{adopt, receive_loop};
-use self::session::{end_session, enqueue, idle, is_gone, poll_inline, retire, send, session_for};
+use self::session::{
+    end_session, enqueue, idle, is_gone, poll_inline, send, send_failed, session_for,
+};
 use self::sweep::start_scanner;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, Runtime};
 use crate::sniff::{QUIC_WAIT, QuicSniffer, UdpSniff};
 use crate::table::{Registration, Tracked};
-use crate::tcp::{new_record, server_host};
+use crate::tcp::{failed_record, new_record, server_host};
 
 mod batch;
 mod nat;
@@ -164,6 +167,10 @@ impl Session {
         self.registration.tracked().record.close();
     }
 
+    fn end(&self, end: ConnEnd) {
+        self.registration.tracked().record.set_end(end);
+    }
+
     fn wake_replies(&self) {
         let waker = lock(&self.replies).take();
         if let Some(waker) = waker {
@@ -188,6 +195,7 @@ mod tests {
     use super::batch::{BATCH, BATCH_DATAGRAMS};
     use super::nat::deliver;
     use super::session::drain_overflow;
+    use super::session::retire;
     use super::*;
     use crate::runtime::Tunnel;
     use crate::table::ConnTable;
@@ -410,8 +418,8 @@ mod tests {
     }
 
     fn inner() -> (Tunnel, Arc<Inner>) {
-        let table = ConnTable::new(Arc::new(NullSink));
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false));
+        let table = ConnTable::new(Arc::new(NullSink), Default::default());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), Default::default());
         let inner = tunnel.inner().clone();
         (tunnel, inner)
     }

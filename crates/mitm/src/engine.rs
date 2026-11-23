@@ -1,21 +1,21 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::sync::lock;
-use concord_common::{BoxStream, PeekedStream};
+use concord_common::{BoxStream, CoreEvent, EventSink, PeekedStream, ScriptNotification};
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
-use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 
 use crate::ca::{Authority, Ca};
 use crate::capture::CaptureStore;
@@ -36,6 +36,9 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIC_MEMORY: Duration = Duration::from_secs(60);
 const QUIC_CACHE_SIZE: usize = 4096;
 const TASK_CONCURRENCY: usize = 2;
+/// Surge's overview, "Performance Constraints": at most 2 JSC sessions run at once, the
+/// engine it recommends for `rule` and `dns` scripts.
+const HOOK_CONCURRENCY: usize = 2;
 const HTTP_METHODS: [&[u8]; 8] = [
     b"GET ",
     b"POST ",
@@ -60,6 +63,8 @@ pub(crate) struct Shared {
     pub dialer: Arc<dyn UpstreamDialer>,
     pub scripts: Arc<ScriptHost>,
     pub clock: Arc<dyn LocalClock>,
+    pub events: Arc<dyn EventSink>,
+    pub trusted_ca: ArcSwapOption<String>,
 }
 
 #[derive(Default)]
@@ -92,7 +97,12 @@ pub(crate) struct Core {
     pub bodies: Arc<Semaphore>,
     pub session_gate: ScriptGate,
     pub task_gate: ScriptGate,
-    pub handle: Handle,
+    pub hook_gate: ScriptGate,
+    /// Where this section's sessions, scripts and schedule run; the engine stops them.
+    pub tasks: concord_common::Tasks,
+    /// Cancelled once another section's engine takes over or MITM is turned off: each
+    /// session finishes the requests it is serving and takes no new one.
+    pub replaced: CancellationToken,
     sessions: AtomicUsize,
     quic: Mutex<QuicCache>,
     trust: Arc<TrustStore>,
@@ -183,7 +193,14 @@ impl Core {
             return None;
         }
         let ca = self.shared.authority.available()?;
-        if !self.config.ca_fingerprint.is_empty() && ca.fingerprint() != self.config.ca_fingerprint
+        if !self.config.ca_fingerprint.is_empty()
+            && (ca.fingerprint() != self.config.ca_fingerprint
+                || self
+                    .shared
+                    .trusted_ca
+                    .load()
+                    .as_deref()
+                    .is_some_and(|trusted| *trusted != self.config.ca_fingerprint))
         {
             return None;
         }
@@ -194,7 +211,7 @@ impl Core {
     /// Runs for every TCP connection, so it has to be cheap. Without TLS
     /// decryption only plain HTTP is offered, which never runs on 443.
     pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {
-        if flow.is_inner()
+        if flow.is_own()
             || self.shared.pressure.level() >= PRESSURE_RELAY
             || !self.config.sources.allows(flow.meta.src.ip())
         {
@@ -203,7 +220,7 @@ impl Core {
         let hosts = &self.config.hosts;
         let port = flow.port;
         let domain = domain_of(flow);
-        if port == HTTP_PORT && self.config.plain_http {
+        if port == HTTP_PORT && (self.config.plain_http || self.shared.dialer.reads_http(flow)) {
             return match (domain, flow.dst_ip) {
                 ("", Some(ip)) => !hosts.excludes(&ip.to_string(), port),
                 (domain, _) => !hosts.excludes(domain, port),
@@ -291,9 +308,19 @@ impl Core {
         invocation.kind = script.kind.name().to_string();
         invocation.argument.clone_from(&script.argument);
         invocation.binary_body = script.binary_body;
+        invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
         invocation.memory_limit = self.config.limits.script_memory;
         invocation.dial = dial;
+        let events = self.shared.events.clone();
+        let (connection, exchange) = (invocation.connection, invocation.exchange);
+        invocation.notify = Some(Arc::new(move |mut notice: ScriptNotification| {
+            if events.enabled() {
+                notice.connection = connection;
+                notice.exchange = exchange;
+                events.publish(CoreEvent::ScriptNotification(notice));
+            }
+        }));
         match timeout_at(deadline, script.program.run(invocation)).await {
             Ok(result) => result,
             Err(_) => Err(ScriptError("the script ran out of time".to_string())),
@@ -305,10 +332,16 @@ impl Core {
 pub struct MitmEngine {
     pub(crate) core: Arc<Core>,
     pub(crate) tasks: Arc<Tasks>,
+    /// Tells this engine's scripts from those of every engine before it.
+    pub(crate) generation: u64,
 }
 
 impl MitmEngine {
-    pub(crate) fn new(config: Config, shared: Arc<Shared>, handle: Handle) -> MitmEngine {
+    pub(crate) fn new(
+        config: Config,
+        shared: Arc<Shared>,
+        tasks: concord_common::Tasks,
+    ) -> MitmEngine {
         if config.enable && config.decrypt_tls && !config.ca_fingerprint.is_empty() {
             let stale = shared
                 .authority
@@ -337,7 +370,9 @@ impl MitmEngine {
             )),
             session_gate: ScriptGate::new(limits.script_concurrency),
             task_gate: ScriptGate::new(TASK_CONCURRENCY),
-            handle,
+            hook_gate: ScriptGate::new(HOOK_CONCURRENCY),
+            tasks,
+            replaced: CancellationToken::new(),
             sessions: AtomicUsize::new(0),
             quic: Mutex::default(),
             client_h2: OnceLock::new(),
@@ -345,10 +380,17 @@ impl MitmEngine {
             unverified_h2: OnceLock::new(),
             unverified_h1: OnceLock::new(),
         });
+        static ENGINES: AtomicU64 = AtomicU64::new(0);
         MitmEngine {
             core,
             tasks: Arc::default(),
+            generation: ENGINES.fetch_add(1, Ordering::Relaxed) + 1,
         }
+    }
+
+    /// Lets its sessions finish what they serve and close, as [Core::replaced] says.
+    pub(crate) fn wind_down(&self) {
+        self.core.replaced.cancel();
     }
 
     pub fn config(&self) -> &Config {

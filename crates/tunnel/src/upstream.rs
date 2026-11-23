@@ -3,17 +3,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use concord_common::{ConnRecord, CoreError, OutboundKind, io_error};
+use concord_common::{ConnRecord, ConnStep, OutboundKind, io_error};
 
 use crate::flow::FlowState;
 use crate::intercept::{
-    ConnMark, DialFailure, HeldConn, InterceptFlow, RuleLabel, Upstream, UpstreamDialer,
-    UpstreamRequest,
+    ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Reject, Route, RuleLabel, Upstream,
+    UpstreamDialer, UpstreamRequest,
 };
 use crate::route::Decision;
-use crate::runtime::Inner;
+use crate::runtime::{Inner, Runtime};
 use crate::table::{ConnTable, Tracked};
-use crate::tcp::{FailedDial, MeteredStream, dial_traced, record_of};
+use crate::tcp::{FailedDial, MeteredStream, dial_decided, record_of, route_traced};
 
 /// `dialMITM`. It holds the tunnel weakly, because the tunnel's interceptor holds this.
 pub(crate) struct TunnelUpstream {
@@ -24,6 +24,7 @@ fn label_of(decision: &Decision) -> Option<RuleLabel> {
     decision.rule.as_ref().map(|rule| RuleLabel {
         name: rule.type_name.clone(),
         payload: rule.payload.clone(),
+        index: rule.index,
     })
 }
 
@@ -44,6 +45,7 @@ impl From<FailedDial> for DialFailure {
 struct Held {
     table: Arc<ConnTable>,
     tracked: Arc<Tracked>,
+    conn: Arc<ConnTag>,
     released: AtomicBool,
     closes: u64,
 }
@@ -57,8 +59,8 @@ impl Held {
 }
 
 impl HeldConn for Held {
-    fn id(&self) -> &str {
-        &self.tracked.record.id
+    fn conn(&self) -> &Arc<ConnTag> {
+        &self.conn
     }
 
     fn release(&self, mark: ConnMark) {
@@ -67,7 +69,10 @@ impl HeldConn for Held {
         }
         match mark {
             ConnMark::Plain => {}
-            ConnMark::Decrypted => self.tracked.record.mitm.store(true, Ordering::Relaxed),
+            ConnMark::Decrypted => {
+                self.tracked.record.timing.mark(ConnStep::Decrypted);
+                self.tracked.record.mitm.store(true, Ordering::Relaxed);
+            }
             ConnMark::Refused => self
                 .tracked
                 .record
@@ -78,6 +83,10 @@ impl HeldConn for Held {
         self.table.list(&self.tracked);
         self.close_if_all_closed();
     }
+
+    fn mark(&self, step: ConnStep) {
+        self.tracked.record.timing.mark(step);
+    }
 }
 
 impl Drop for Held {
@@ -86,9 +95,17 @@ impl Drop for Held {
     }
 }
 
+/// What [TunnelUpstream::route] decided, kept for the dial.
+struct Plan {
+    flow: FlowState,
+    decision: Decision,
+    runtime: Arc<Runtime>,
+    closes: u64,
+}
+
 #[async_trait]
 impl UpstreamDialer for TunnelUpstream {
-    async fn dial(&self, request: UpstreamRequest) -> Result<Upstream, DialFailure> {
+    async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
         let inner = self
             .inner
             .upgrade()
@@ -98,15 +115,53 @@ impl UpstreamDialer for TunnelUpstream {
             .runtime_for(request.flow.meta.inbound.kind)
             .ok_or_else(|| io_error("the core is not running"))?;
         let mut flow = FlowState::of_intercept(&request.flow);
-        let (remote, decision) = dial_traced(&inner, &runtime, &mut flow).await?;
-        let kind = decision.leaf.info().kind;
-        if matches!(kind, OutboundKind::Reject | OutboundKind::RejectDrop) {
-            return Err(DialFailure {
-                chain: decision.chain.to_vec(),
-                rule: label_of(&decision),
-                error: CoreError::Rejected("rejected by the rules".to_string()).into(),
-            });
+        flow.http = request.http.clone();
+        let decision = route_traced(&inner, &runtime, &mut flow).await?;
+        let reject = match decision.leaf.info().kind {
+            OutboundKind::Reject => Some(Reject::Reply),
+            OutboundKind::RejectDrop => Some(Reject::Drop),
+            _ => None,
+        };
+        let chain = Arc::from(decision.chain.clone());
+        let rule = label_of(&decision);
+        let http_pending = decision.http_pending;
+        let plan = Plan {
+            flow,
+            decision,
+            runtime,
+            closes,
+        };
+        Ok(Route::new(
+            chain,
+            rule,
+            reject,
+            http_pending,
+            Box::new(plan),
+        ))
+    }
+
+    async fn dial_routed(
+        &self,
+        request: UpstreamRequest,
+        mut route: Route,
+    ) -> Result<Upstream, DialFailure> {
+        if route.reject.is_some() {
+            return Err(route.rejected());
         }
+        let Plan {
+            mut flow,
+            decision,
+            runtime,
+            closes,
+        } = *route
+            .take_plan()
+            .and_then(|plan| plan.downcast::<Plan>().ok())
+            .ok_or_else(|| io_error("a route is dialed once"))?;
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| io_error("the tunnel is gone"))?;
+        let (remote, decision) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
         tracing::info!("{}", decision.match_text(&flow, &inner.live()));
         let record = record_of(&flow, &decision, &remote);
         let all_closed = || DialFailure {
@@ -121,29 +176,38 @@ impl UpstreamDialer for TunnelUpstream {
             if inner.table.closes() != closes {
                 return Err(all_closed());
             }
+            let conn = ConnTag::of(&record);
             let registration = inner.table.prepare(record, 0);
             let held = Held {
                 table: inner.table.clone(),
                 tracked: registration.tracked().clone(),
+                conn,
                 released: AtomicBool::new(false),
                 closes,
             };
             return Ok(Upstream {
                 stream: Box::new(MeteredStream::new(remote, registration)),
-                id: None,
+                conn: None,
                 held: Some(Arc::new(held)),
             });
         }
         record.mitm.store(true, Ordering::Relaxed);
-        let id = Arc::from(record.id.as_str());
+        let conn = ConnTag::of(&record);
         let Some(registration) = inner.table.register_since(record, closes) else {
             return Err(all_closed());
         };
         Ok(Upstream {
             stream: Box::new(MeteredStream::new(remote, registration)),
-            id: Some(id),
+            conn: Some(conn),
             held: None,
         })
+    }
+
+    fn reads_http(&self, flow: &InterceptFlow) -> bool {
+        self.inner
+            .upgrade()
+            .and_then(|inner| inner.runtime_for(flow.meta.inbound.kind))
+            .is_some_and(|runtime| runtime.program.demands().http)
     }
 
     fn record_closed(
@@ -151,25 +215,20 @@ impl UpstreamDialer for TunnelUpstream {
         flow: &InterceptFlow,
         chain: &[Arc<str>],
         rule: Option<&RuleLabel>,
-    ) -> Option<Arc<str>> {
+    ) -> Option<Arc<ConnTag>> {
         let inner = self.inner.upgrade()?;
         let meta = FlowState::of_intercept(flow).conn_meta(String::new());
         let (name, payload) = match rule {
             Some(rule) => (rule.name.clone(), rule.payload.clone()),
             None => (Arc::from(""), Arc::from("")),
         };
-        let record = Arc::new(ConnRecord::new(
-            meta,
-            chain.into(),
-            Box::new([]),
-            name,
-            payload,
-            false,
-            0,
-        ));
+        let mut record = ConnRecord::new(meta, chain.into(), Box::new([]), name, payload, false, 0);
+        record.rule_index = rule.and_then(|rule| rule.index);
+        record.timing = flow.timing.clone();
+        let record = Arc::new(record);
         record.mitm.store(true, Ordering::Relaxed);
-        let id = Arc::from(record.id.as_str());
+        let conn = ConnTag::of(&record);
         drop(inner.table.register(record, 0));
-        Some(id)
+        Some(conn)
     }
 }

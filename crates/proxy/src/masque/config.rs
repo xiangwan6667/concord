@@ -2,14 +2,20 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_config::proxy::MasqueOpts;
+use concord_config::proxy::{IP_STACK_MODES, MasqueOpts};
 use concord_netstack::Congestion;
+use concord_quic::ObfsSpec;
 use ipnetwork::IpNetwork;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{Crypto, ObfsSpec, QuicLink};
+use crate::quic::{Crypto, QuicLink};
 use crate::wireguard::config::{DnsServer, dns_server};
+
+const INITIAL_PACKET_SIZE: u16 = 1242;
+const INITIAL_WINDOW: u64 = 32 * INITIAL_PACKET_SIZE as u64;
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
+const DATAGRAM_FRAME: u64 = 16_383;
 
 pub(super) struct Config {
     pub(super) link: QuicLink,
@@ -116,29 +122,23 @@ fn local_addrs(opts: &MasqueOpts, l4: bool) -> Result<Vec<IpAddr>, BuildError> {
 }
 
 fn stack_congestion(opts: &MasqueOpts) -> Result<Congestion, BuildError> {
-    if !matches!(
-        opts.ip_stack_mode.to_ascii_lowercase().as_str(),
-        "" | "auto" | "mips" | "gvisor"
-    ) {
+    if !opts.ip_stack_mode.is_empty()
+        && !IP_STACK_MODES
+            .iter()
+            .any(|mode| mode.eq_ignore_ascii_case(&opts.ip_stack_mode))
+    {
         return Err(BuildError::invalid("invalid MASQUE IP stack mode"));
     }
-    let congestion = match opts
-        .ip_stack_congestion_controller
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "cubic" => Congestion::Cubic,
-        "reno" => Congestion::Reno,
-        "bbr" | "bbr3" => {
-            tracing::warn!("MASQUE IP stack BBR is unavailable; using cubic");
-            Congestion::Cubic
-        }
-        _ => {
+    let name = opts.ip_stack_congestion_controller.to_ascii_lowercase();
+    let (congestion, implemented) = Congestion::parse(&name);
+    if !implemented {
+        if name != "bbr3" {
             return Err(BuildError::invalid(
                 "invalid MASQUE IP stack congestion controller",
             ));
         }
-    };
+        tracing::warn!("MASQUE IP stack bbr3 is unavailable; using cubic");
+    }
     Ok(congestion)
 }
 
@@ -170,28 +170,28 @@ fn remote_dns(opts: &MasqueOpts, l4: bool) -> Result<Vec<DnsServer>, BuildError>
 }
 
 fn transport(opts: &MasqueOpts) -> quinn::TransportConfig {
-    let mut transport = crate::quic::transport_config();
+    let mut transport = concord_quic::transport_config();
     let mut cubic = quinn::congestion::CubicConfig::default();
-    cubic.initial_window(32 * 1242);
+    cubic.initial_window(INITIAL_WINDOW);
     transport.congestion_controller_factory(Arc::new(cubic));
     transport
-        .initial_mtu(1242)
-        .keep_alive_interval(Some(Duration::from_secs(30)))
-        .datagram_receive_buffer_size(Some(crate::quic::datagram_buffer(16_383)));
-    let cwnd = u64::from(if opts.cwnd == 0 { 32 } else { opts.cwnd });
+        .initial_mtu(INITIAL_PACKET_SIZE)
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .datagram_receive_buffer_size(Some(concord_quic::datagram_buffer(DATAGRAM_FRAME)));
+    let cwnd = concord_quic::or_default(opts.cwnd, concord_quic::DEFAULT_CWND);
     match opts.congestion_controller.as_str() {
         "new_reno" => {
             let mut reno = quinn::congestion::NewRenoConfig::default();
-            reno.initial_window(32 * 1242);
+            reno.initial_window(INITIAL_WINDOW);
             transport.congestion_controller_factory(Arc::new(reno));
         }
         "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-            transport.congestion_controller_factory(crate::quic::bbr_factory(
-                crate::quic::BbrProfile::parse(&opts.bbr_profile),
+            transport.congestion_controller_factory(concord_quic::bbr_factory(
+                concord_quic::BbrProfile::parse(&opts.bbr_profile),
                 cwnd * if opts.congestion_controller == "bbr_meta_v1" {
-                    crate::quic::INITIAL_PACKET_SIZE
+                    concord_quic::INITIAL_PACKET_SIZE
                 } else {
-                    1242
+                    u64::from(INITIAL_PACKET_SIZE)
                 },
             ));
         }

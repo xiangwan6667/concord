@@ -15,12 +15,18 @@ mod facade;
 mod forward;
 mod headers;
 mod heads;
+mod hooks;
+#[cfg(all(test, feature = "script"))]
+mod hooks_tests;
 mod hostlist;
 mod jq;
 mod limits;
+mod module_view;
 mod pattern;
 #[cfg(feature = "script")]
 mod quickjs;
+#[cfg(test)]
+mod routing_tests;
 mod rules;
 mod script;
 #[cfg(test)]
@@ -37,7 +43,10 @@ mod view;
 mod view_tests;
 
 pub use ca::{Authority, Ca, CaError, CertificateInfo};
-pub use capture::{Action, Body, Exchange, ExchangeList, ExchangeSummary};
+pub use capture::{
+    Action, AnsweredBy, App, Body, Exchange, ExchangeList, ExchangeSummary, Facets, QueryAnswer,
+    RateBucket, RouteNote,
+};
 pub use concord_config::mitm::{IssueKind, LineError};
 pub use config::{Config, Issue, LineEntry, RawConfig, Validation};
 pub use cron::{LocalClock, UtcClock};
@@ -46,6 +55,7 @@ pub use facade::{Mitm, MitmEnv};
 pub use limits::{
     PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY, RawLimits,
 };
+pub use module_view::{IgnoredView, ModuleView, RuleView};
 #[cfg(feature = "script")]
 pub use quickjs::QuickJs;
 pub use script::{
@@ -54,4 +64,8 @@ pub use script::{
     ScriptRequest, ScriptResponse, ScriptResult, ScriptRuntime,
 };
 pub use task::{ScriptOutput, ScriptRunError};
-pub use view::LineView;
+pub use view::{
+    BodyReplacementView, BodyRewriteView, HeaderAction, HeaderRewriteView, HeaderView,
+    HostEntryView, HostsView, LineView, MapLocalView, Phase, ScriptView, ScriptViewKind,
+    SourceEntryView, SourcesView, UrlRewriteView,
+};

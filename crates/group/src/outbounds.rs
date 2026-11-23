@@ -1,5 +1,6 @@
 mod build;
 mod select;
+mod smart;
 
 use std::collections::HashMap;
 use std::io;
@@ -26,7 +27,7 @@ use crate::node::{Ghost, Item, Leaf, Node};
 use crate::provider::{self, ProxyProvider};
 use crate::shared::Shared;
 
-pub use self::select::{SelectOutcome, Staged};
+pub use self::select::{SelectError, Staged};
 
 pub(crate) enum Entry {
     Leaf(Arc<Leaf>),
@@ -354,7 +355,7 @@ impl Outbounds {
         let weak = Arc::downgrade(self);
         let refresher_stop = stop.child_token();
         let refresher_owner = weak.clone();
-        tokio::spawn(async move {
+        self.shared.tasks.spawn(async move {
             loop {
                 let Some(outbounds) = refresher_owner.upgrade() else {
                     return;
@@ -372,17 +373,18 @@ impl Outbounds {
             }
         });
         for provider in &self.providers {
-            tokio::spawn(provider::run(
+            self.shared.tasks.spawn(provider::run(
                 Arc::downgrade(provider),
                 stop.child_token(),
                 answered.clone(),
             ));
         }
-        lock(&self.supervisor).reconcile(&self.checks, &weak, &stop);
+        lock(&self.supervisor).reconcile(&self.checks, &weak, &stop, &self.shared.tasks);
     }
 
     pub fn reconcile_checks(self: &Arc<Self>, stop: &CancellationToken) {
-        lock(&self.supervisor).reconcile(&self.checks, &Arc::downgrade(self), stop);
+        let tasks = &self.shared.tasks;
+        lock(&self.supervisor).reconcile(&self.checks, &Arc::downgrade(self), stop, tasks);
     }
 
     /// Counts a failed dial against the groups it went through, which test
@@ -400,7 +402,7 @@ impl Outbounds {
                 continue;
             };
             let counts = match group.policy() {
-                Policy::UrlTest { .. } => true,
+                Policy::UrlTest { .. } | Policy::Smart { .. } => true,
                 Policy::Fallback | Policy::LoadBalance(_) => network == Network::Tcp,
                 _ => false,
             };
@@ -412,7 +414,7 @@ impl Outbounds {
                 && let Some(outbounds) = self.me.upgrade()
             {
                 let group = group.clone();
-                tokio::spawn(async move {
+                self.shared.tasks.spawn(async move {
                     join_all(group.checks().map(|check| check.check(&outbounds))).await;
                     group.finish_checking();
                 });
@@ -434,7 +436,10 @@ impl Outbounds {
                 self.table.get(name),
                 Some(Entry::Group(group)) if matches!(
                     group.policy(),
-                    Policy::UrlTest { .. } | Policy::Fallback | Policy::LoadBalance(_)
+                    Policy::UrlTest { .. }
+                        | Policy::Smart { .. }
+                        | Policy::Fallback
+                        | Policy::LoadBalance(_)
                 )
             )
         });

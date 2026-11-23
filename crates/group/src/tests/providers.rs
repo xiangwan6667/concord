@@ -216,7 +216,7 @@ async fn an_update_swaps_the_members_the_pick_and_the_exit() {
     write_file(&rig, &list(&["n1", "n2"]));
     let provider = rig.out.provider("p").unwrap();
     provider.initial().await.unwrap();
-    rig.out.select("g", "n2").await;
+    rig.out.select("g", "n2").await.unwrap();
     assert_eq!(rig.leaf("g"), "n2");
     let before = rig.out.exit_identity(&rig.resolve("g")).unwrap();
     let moved = rig.moved.count();
@@ -322,7 +322,6 @@ async fn an_http_error_status_carries_its_code() {
     let rig = Rig::new(HTTP_PROVIDER);
     rig.fetcher.serve_with("http://sub.test/list", 404, &[], "");
     let err = rig.out.provider("p").unwrap().update().await.unwrap_err();
-    assert_eq!(err.status_code(), Some(404));
     assert_eq!(err.to_string(), "404 Not Found");
 }
 
@@ -407,4 +406,17 @@ fn an_explicit_zero_interval_registers_zero_on_the_provider() {
     assert_eq!(extra_interval("interval: 0"), Duration::ZERO);
     assert_eq!(extra_interval("other: 1"), Duration::ZERO);
     assert_eq!(extra_interval("interval: 90"), Duration::from_secs(90));
+}
+
+#[tokio::test]
+async fn a_provider_s_task_ends_when_the_engine_stops() {
+    let (tasks, tracker, engine_stop) = tracked();
+    let rig = Rig::tracked(FILE_PROVIDER, tasks);
+    write_file(&rig, &list(&["n1"]));
+    rig.out
+        .start_background(CancellationToken::new(), answered());
+    until_phases(&rig, 2).await;
+    assert!(!tracker.is_empty());
+    engine_stop.cancel();
+    assert!(ended_within(&tracker, Duration::from_secs(1)).await);
 }

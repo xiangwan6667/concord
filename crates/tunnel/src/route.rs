@@ -3,11 +3,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use concord_common::query_trail::traced;
+use concord_common::scripts::RuleScriptRequest;
 use concord_common::{
-    CoreError, FindProcessMode, Initiator, IpVersion, LookupIps, Network, Outbound, TunnelMode,
+    ConnStep, CoreError, FindProcessMode, Initiator, IpVersion, LookupIps, Network, Outbound,
+    RouteState, TunnelMode,
 };
-use concord_group::{Resolved, Touch};
-use concord_rules::{MatchCtx, RuleInfo, Step};
+use concord_group::{Outbounds, Resolved, Touch};
+use concord_rules::{MatchCtx, RouteProgram, RuleRef, Step};
 use rand::seq::IndexedRandom;
 use tokio::time::timeout;
 
@@ -16,9 +19,52 @@ use crate::runtime::{LiveOptions, Runtime};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A script's own requests go out as the core's, which are not asked, so no rule script
+/// waits on a run of itself.
+async fn ask_script(flow: &FlowState, state: &RouteState, runtime: &Runtime, name: &str) -> bool {
+    if flow.is_inner() {
+        return false;
+    }
+    runtime.scripts.rule(name, &rule_request(flow, state)).await
+}
+
+fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
+    let meta = &flow.meta;
+    let http = state.http.as_deref();
+    let protocol = match (http, meta.network) {
+        (Some(http), _) if http.url.starts_with("https:") => "HTTPS",
+        (Some(_), _) => "HTTP",
+        (None, Network::Udp) => "UDP",
+        (None, Network::Tcp) => "TCP",
+    };
+    let user_agent = http
+        .and_then(|http| http.user_agent.as_deref())
+        .or(meta.inbound.user_agent.as_deref());
+    RuleScriptRequest {
+        hostname: state
+            .host
+            .as_ref()
+            .map(ToString::to_string)
+            .or_else(|| state.ip.map(|ip| ip.to_string())),
+        dest_port: meta.dst.port(),
+        protocol,
+        source_ip: Some(meta.src.ip()),
+        source_port: Some(meta.src.port()),
+        listen_port: meta.inbound.addr.map(|addr| addr.port()),
+        process_path: state.process.as_ref().map(|process| process.path.clone()),
+        user_agent: user_agent.map(str::to_string),
+        url: http.map(|http| http.url.to_string()),
+        dns_result: state.ip_resolved.then(|| match flow.resolved.is_empty() {
+            true => state.ip.into_iter().collect(),
+            false => flow.resolved.clone(),
+        }),
+    }
+}
+
 pub(crate) struct MatchedRule {
     pub type_name: Arc<str>,
     pub payload: Arc<str>,
+    pub index: Option<u32>,
 }
 
 pub(crate) struct Decision {
@@ -28,10 +74,19 @@ pub(crate) struct Decision {
     pub provider_chain: Box<[Arc<str>]>,
     pub exit_group: Option<Arc<str>>,
     pub rule: Option<MatchedRule>,
+    /// A rule ahead of the deciding one waited for an HTTP request the flow does not carry.
+    pub http_pending: bool,
+    /// Whether the chain passes through a smart group, worked out once when the flow is routed.
+    pub smart: bool,
 }
 
 impl Decision {
-    fn of(target: &str, resolved: Resolved, rule: Option<MatchedRule>) -> io::Result<Self> {
+    fn of(
+        outbounds: &Outbounds,
+        target: &str,
+        resolved: Resolved,
+        rule: Option<MatchedRule>,
+    ) -> io::Result<Self> {
         match resolved {
             Resolved::Route {
                 leaf,
@@ -41,18 +96,39 @@ impl Decision {
                 ..
             } => Ok(Decision {
                 target: target.to_string(),
+                smart: outbounds.has_smart(&chain),
                 leaf,
                 chain,
                 provider_chain,
                 exit_group,
                 rule,
+                http_pending: false,
             }),
-            Resolved::Rematch(leaf) => Ok(rematch_decision(target, leaf, rule)),
+            Resolved::Rematch(leaf) => {
+                let info = leaf.info();
+                let provider = info.provider.clone().unwrap_or_else(|| Arc::from(""));
+                let chain: Box<[Arc<str>]> = Box::new([info.name.clone()]);
+                Ok(Decision {
+                    target: target.to_string(),
+                    provider_chain: Box::new([provider]),
+                    leaf,
+                    chain,
+                    exit_group: None,
+                    rule,
+                    http_pending: false,
+                    smart: false,
+                })
+            }
             Resolved::Rejected(reason) => Err(CoreError::Rejected(reason.to_string()).into()),
             Resolved::Pass | Resolved::PassRule | Resolved::Unknown => {
                 Err(CoreError::UnknownNode(target.to_string()).into())
             }
         }
+    }
+
+    fn pending(mut self, http_pending: bool) -> Self {
+        self.http_pending = http_pending;
+        self
     }
 
     /// `exitName`: a load balancer is the exit, since it spreads connections without
@@ -131,9 +207,22 @@ pub(crate) async fn lookup_process(flow: &mut FlowState, runtime: &Runtime) {
         .put(key, flow.process.clone(), Instant::now());
 }
 
+pub(crate) async fn route(
+    flow: &mut FlowState,
+    runtime: &Runtime,
+    live: &LiveOptions,
+    touch: Touch,
+) -> io::Result<Decision> {
+    let decided = decide(flow, runtime, live, touch).await;
+    if decided.is_ok() {
+        flow.timing.mark(ConnStep::Routed);
+    }
+    decided
+}
+
 /// `resolveMetadata` and `match`, with the walk through groups and rules made an
 /// explicit loop.
-pub(crate) async fn route(
+async fn decide(
     flow: &mut FlowState,
     runtime: &Runtime,
     live: &LiveOptions,
@@ -142,10 +231,7 @@ pub(crate) async fn route(
     let host_key = flow.host.clone();
     let host_key = host_key.as_deref();
     if let Some(name) = flow.special_proxy.clone() {
-        let resolved = runtime
-            .outbounds
-            .resolve(&name, &flow.meta, host_key, touch);
-        return Decision::of(&name, resolved, None);
+        return resolve_named(runtime, flow, host_key, touch, &name);
     }
 
     if let Some(host) = host_key
@@ -162,22 +248,23 @@ pub(crate) async fn route(
     }
 
     match live.mode {
-        TunnelMode::Direct => {
-            let resolved = runtime
-                .outbounds
-                .resolve("DIRECT", &flow.meta, host_key, touch);
-            return Decision::of("DIRECT", resolved, None);
-        }
-        TunnelMode::Global => {
-            let resolved = runtime
-                .outbounds
-                .resolve("GLOBAL", &flow.meta, host_key, touch);
-            return Decision::of("GLOBAL", resolved, None);
-        }
+        TunnelMode::Direct => return resolve_named(runtime, flow, host_key, touch, "DIRECT"),
+        TunnelMode::Global => return resolve_named(runtime, flow, host_key, touch, "GLOBAL"),
         TunnelMode::Rule => {}
     }
 
     match_rules(flow, runtime, touch, host_key).await
+}
+
+fn resolve_named(
+    runtime: &Runtime,
+    flow: &FlowState,
+    host_key: Option<&str>,
+    touch: Touch,
+    name: &str,
+) -> io::Result<Decision> {
+    let resolved = runtime.outbounds.resolve(name, &flow.meta, host_key, touch);
+    Decision::of(&runtime.outbounds, name, resolved, None)
 }
 
 async fn match_rules(
@@ -200,10 +287,8 @@ async fn match_rules(
         match run.step(&flow.meta, &state, &ctx) {
             Step::Done => {
                 flow.observed = run.take_observed();
-                let resolved = runtime
-                    .outbounds
-                    .resolve("DIRECT", &flow.meta, host_key, touch);
-                return Decision::of("DIRECT", resolved, None);
+                return resolve_named(runtime, flow, host_key, touch, "DIRECT")
+                    .map(|decision| decision.pending(run.http_pending()));
             }
             Step::NeedIp => {
                 resolve_rule_ip(flow, runtime).await;
@@ -214,6 +299,10 @@ async fn match_rules(
                 lookup_process(flow, runtime).await;
                 state.process = flow.process.clone();
                 state.process_looked_up = true;
+            }
+            Step::NeedScript { id, name } => {
+                let matched = ask_script(flow, &state, runtime, name).await;
+                state.scripts.push((id, matched));
             }
             Step::Candidate { target, rule } => {
                 let candidate = runtime
@@ -227,11 +316,14 @@ async fn match_rules(
                         }
                         flow.observed = run.take_observed();
                         let name = leaf.info().name.clone();
-                        return Ok(rematch_decision(
+                        let matched = matched_rule(&runtime.program, rule);
+                        return Decision::of(
+                            &runtime.outbounds,
                             &name,
-                            leaf,
-                            Some(matched_rule(runtime.program.rule_at(rule))),
-                        ));
+                            Resolved::Rematch(leaf),
+                            Some(matched),
+                        )
+                        .map(|decision| decision.pending(run.http_pending()));
                     }
                     Resolved::Unknown | Resolved::Pass => {
                         run.skip();
@@ -262,35 +354,20 @@ async fn match_rules(
                     candidate
                 };
                 flow.observed = run.take_observed();
-                let matched = matched_rule(runtime.program.rule_at(rule));
-                return Decision::of(target, resolved, Some(matched));
+                let matched = matched_rule(&runtime.program, rule);
+                return Decision::of(&runtime.outbounds, target, resolved, Some(matched))
+                    .map(|decision| decision.pending(run.http_pending()));
             }
         }
     }
 }
 
-fn matched_rule(info: RuleInfo<'_>) -> MatchedRule {
+fn matched_rule(program: &RouteProgram, rule: RuleRef) -> MatchedRule {
+    let info = program.rule_at(rule);
     MatchedRule {
         type_name: Arc::from(info.type_name),
         payload: Arc::from(info.payload),
-    }
-}
-
-fn rematch_decision(target: &str, leaf: Arc<dyn Outbound>, rule: Option<MatchedRule>) -> Decision {
-    let name = leaf.info().name.clone();
-    Decision {
-        target: target.to_string(),
-        provider_chain: vec![
-            leaf.info()
-                .provider
-                .clone()
-                .unwrap_or_else(|| Arc::from("")),
-        ]
-        .into(),
-        leaf,
-        chain: vec![name].into(),
-        exit_group: None,
-        rule,
+        index: rule.main_index(),
     }
 }
 
@@ -331,10 +408,15 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
     let Some(host) = flow.host.clone() else {
         return;
     };
-    let lookup = runtime.dns_lookup(&host, IpVersion::Dual, Initiator::Rule);
-    match timeout(DNS_TIMEOUT, lookup).await {
+    flow.timing.mark(ConnStep::DnsStart);
+    let lookup = runtime.dns_lookup(flow, &host, IpVersion::Dual, Initiator::Rule);
+    let (looked_up, queries) = traced(timeout(DNS_TIMEOUT, lookup)).await;
+    flow.timing.mark(ConnStep::DnsEnd);
+    flow.note_queries(queries);
+    match looked_up {
         Ok(Ok(ips)) => {
             flow.dst_ip = pick_ip(&ips);
+            flow.resolved = ips.v4.iter().chain(&ips.v6).copied().collect();
             if let Some(ip) = flow.dst_ip {
                 tracing::debug!("[DNS] {host} --> {ip}");
             }
@@ -347,6 +429,27 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_script_reads_every_address_the_rules_resolved() {
+        let meta = concord_common::FlowMeta {
+            dscp: 0,
+            network: Network::Tcp,
+            inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Socks5),
+            src: "10.0.0.1:1000".parse().unwrap(),
+            dst: concord_common::Address::new("a.example", 443),
+        };
+        let mut flow = FlowState::new(meta);
+        flow.ip_resolved = true;
+        flow.dst_ip = Some("1.1.1.1".parse().unwrap());
+        let only = rule_request(&flow, &flow.route_state());
+        assert_eq!(only.dns_result, Some(vec!["1.1.1.1".parse().unwrap()]));
+        flow.resolved = ["2.2.2.2", "1.1.1.1", "2001:db8::1"]
+            .map(|ip| ip.parse().unwrap())
+            .to_vec();
+        let every = rule_request(&flow, &flow.route_state());
+        assert_eq!(every.dns_result.as_deref(), Some(&flow.resolved[..]));
+    }
 
     #[test]
     fn a_v4_answer_wins_over_v6_and_v6_is_the_fallback() {

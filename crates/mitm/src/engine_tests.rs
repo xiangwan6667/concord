@@ -5,35 +5,21 @@ use std::time::Duration;
 
 use concord_common::intercept::{ConnMark, Offer};
 use concord_common::sync::lock;
-use concord_common::{Address, InboundKind};
+use concord_common::{Address, ConnStep, InboundKind};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::testing::{
-    Client, Handler, Reply, Rig, Service, Wire, eventually, flow, flow_of, full_body, offer_on,
-    rig_for, start_server, start_service,
+    Client, Handler, Reply, Rig, Service, Wire, echo, eventually, flow, flow_of, full_body,
+    offer_on, rig_for, start_server, start_service,
 };
 
-fn echo() -> Handler {
-    Arc::new(|seen| {
-        let text = |name: &str| {
-            seen.headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_string()
-        };
-        let reply = match seen.path.as_str() {
-            "/api" => Reply::ok(r#"{"ad":true,"items":[]}"#),
-            _ => Reply::ok(&format!(
-                "{}|{}|{}|{}",
-                seen.host,
-                seen.path,
-                text("x-added"),
-                String::from_utf8_lossy(&seen.body)
-            )),
-        };
-        reply.with("X-Upstream", "yes")
+/// `echo`, except `/api` answers a JSON document for the body rewrites to edit.
+fn api_or_echo() -> Handler {
+    let echo = echo();
+    Arc::new(move |seen| match seen.path.as_str() {
+        "/api" => Reply::ok(r#"{"ad":true,"items":[]}"#).with("X-Upstream", "yes"),
+        _ => echo(seen),
     })
 }
 
@@ -45,7 +31,7 @@ async fn rig(handler: Handler, tls: bool, alpn: &[&str]) -> (crate::testing::Tes
 
 #[tokio::test]
 async fn rewrites_decrypted_requests() {
-    let (server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let errors = rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -112,7 +98,7 @@ async fn rewrites_decrypted_requests() {
 
 #[tokio::test]
 async fn rewrites_json_bodies_with_jq() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let errors = rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -156,7 +142,7 @@ async fn url_and_header_rejects_by_the_request_head() {
             r"^https?://example\.test/d \r\nHost:\sexample\.test\r\n url-and-header reject-array",
         ],
     });
-    let (_plain, plain) = rig(echo(), false, &[]).await;
+    let (_plain, plain) = rig(api_or_echo(), false, &[]).await;
     assert!(plain.config(config.clone()).is_empty());
     let mut client = Client::plain(&plain, "example.test", 80).await;
     let request = client.request("GET", "/d", &[("User-Agent", "httpdns/2.1")], "");
@@ -170,7 +156,7 @@ async fn url_and_header_rejects_by_the_request_head() {
         "matching is case-sensitive, so only the Host line matches"
     );
 
-    let (_tls, tls) = rig(echo(), true, &["h2"]).await;
+    let (_tls, tls) = rig(api_or_echo(), true, &["h2"]).await;
     assert!(tls.config(config).is_empty());
     let mut client = Client::tls(&tls, "example.test", 443, &["h2"])
         .await
@@ -244,7 +230,7 @@ async fn rewrites_follow_the_status_and_both_heads() {
 
 #[tokio::test]
 async fn a_whole_head_rewrite_changes_the_head_but_not_the_host() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let errors = rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -303,7 +289,7 @@ async fn a_whole_head_rewrite_changes_the_head_but_not_the_host() {
 
 #[tokio::test]
 async fn map_local_and_request_body_mocks_read_the_request_head() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let errors = rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -345,10 +331,48 @@ async fn map_local_and_request_body_mocks_read_the_request_head() {
 }
 
 #[tokio::test]
+async fn a_map_local_file_larger_than_a_piece_is_read_from_disk_at_each_answer() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let resources = rig.resources();
+    std::fs::create_dir_all(&resources).unwrap();
+    let large: Vec<u8> = (0..crate::rules::LOCAL_PIECE * 3 + 7)
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    std::fs::write(resources.join("large.txt"), &large).unwrap();
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "map-local": [r#"^https://example\.test/large data="large.txt""#],
+        "request-body-mock": [r#"^https://example\.test/mock data="large.txt""#],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+
+    let answer = client.get("/large").await;
+    assert_eq!(answer.status.as_u16(), 200);
+    assert_eq!(answer.header("content-length"), large.len().to_string());
+    assert!(answer.body == large);
+    let request = client.request("POST", "/mock", &[], "original");
+    let echoed = client.send(request).await.unwrap().text();
+    assert_eq!(
+        echoed
+            .strip_prefix("example.test|/mock||")
+            .map(str::as_bytes),
+        Some(large.as_slice())
+    );
+
+    std::fs::remove_file(resources.join("large.txt")).unwrap();
+    assert_eq!(client.get("/large").await.status.as_u16(), 502);
+}
+
+#[tokio::test]
 async fn skips_verifying_only_the_hosts_listed_for_it() {
     let wire = hello("example.test", &["http/1.1"]);
     for (listed, decrypted) in [("example.test", true), ("other.test", false)] {
-        let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+        let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
         let errors = rig.config(json!({
             "enable": true,
             "hostname": ["example.test", "other.test"],
@@ -371,8 +395,38 @@ async fn skips_verifying_only_the_hosts_listed_for_it() {
 }
 
 #[tokio::test]
+async fn a_pinned_ca_decrypts_only_while_the_host_finds_it_trusted() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let fingerprint = rig
+        .mitm
+        .authority()
+        .current()
+        .unwrap()
+        .fingerprint()
+        .to_string();
+    let pinned =
+        json!({"enable": true, "hostname": ["example.test"], "ca-fingerprint": fingerprint});
+    let decrypts = |trusted: Option<&str>| {
+        rig.mitm.set_trusted_ca(trusted.map(str::to_string));
+        rig.mitm
+            .engine()
+            .unwrap()
+            .match_tcp(&flow("example.test", 443))
+    };
+    rig.config(pinned);
+    assert!(decrypts(None));
+    assert!(!decrypts(Some("")));
+    assert!(decrypts(Some(&fingerprint.replace(':', "").to_lowercase())));
+    rig.config(json!({"enable": true, "hostname": ["example.test"]}));
+    assert!(
+        decrypts(Some("")),
+        "a config that pins no CA decrypts whatever the host found"
+    );
+}
+
+#[tokio::test]
 async fn decrypts_only_for_the_clients_listed() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -391,7 +445,7 @@ async fn decrypts_only_for_the_clients_listed() {
 
 #[tokio::test]
 async fn dials_the_host_a_rewrite_moves_to() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -440,7 +494,7 @@ async fn decodes_a_gzip_body_it_rewrites() {
 
 #[tokio::test]
 async fn relays_a_websocket() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -471,7 +525,7 @@ async fn relays_a_websocket() {
 
 #[tokio::test]
 async fn serves_plain_http() {
-    let (_server, rig) = rig(echo(), false, &[]).await;
+    let (_server, rig) = rig(api_or_echo(), false, &[]).await;
     rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -579,7 +633,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 
 #[tokio::test]
 async fn leaves_what_it_cannot_decrypt() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -602,7 +656,7 @@ async fn leaves_what_it_cannot_decrypt() {
 
 #[tokio::test]
 async fn leaves_a_connection_its_server_fails() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -611,7 +665,7 @@ async fn leaves_a_connection_its_server_fails() {
     assert_eq!(declined(&rig, flow("example.test", 443), &wire).await, wire);
     assert_eq!(rig.dialer.marks().len(), 0);
 
-    let (server, rig) = self::rig(echo(), true, &["http/1.1"]).await;
+    let (server, rig) = self::rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({"enable": true, "hostname": ["example.test"]}));
     let wire = hello("example.test", &["http/1.1"]);
     assert_eq!(
@@ -624,7 +678,7 @@ async fn leaves_a_connection_its_server_fails() {
 
 #[tokio::test]
 async fn reads_the_server_name_when_only_the_address_is_known() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -659,7 +713,7 @@ async fn reads_the_server_name_when_only_the_address_is_known() {
 
 #[tokio::test]
 async fn marks_and_keeps_what_decrypting_a_client_refused() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -669,6 +723,7 @@ async fn marks_and_keeps_what_decrypting_a_client_refused() {
         .unwrap();
     client.get("/").await;
     assert_eq!(rig.dialer.marks(), vec![Some(ConnMark::Decrypted)]);
+    assert_eq!(rig.dialer.steps(), vec![vec![ConnStep::TargetTls]]);
 
     let (near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
     let empty = rustls::RootCertStore::empty();
@@ -697,7 +752,7 @@ async fn marks_and_keeps_what_decrypting_a_client_refused() {
 
 #[tokio::test]
 async fn leaves_the_cores_own_connections_alone() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -707,8 +762,32 @@ async fn leaves_the_cores_own_connections_alone() {
 }
 
 #[tokio::test]
+async fn leaves_the_hosts_own_connections_alone() {
+    let server = start_server(false, &[], api_or_echo()).await;
+    let rig = rig_for(&server, None);
+    rig.config(json!({
+        "enable": true,
+        "hostname": ["listed.test"],
+        "url-rewrite": [r"^http://other\.test/never _ reject"],
+        "skip-server-cert-verify": true,
+    }));
+    let engine = rig.mitm.engine().unwrap();
+    for (host, port) in [
+        ("listed.test", 443),
+        ("listed.test", 80),
+        ("other.test", 80),
+    ] {
+        let ordinary = flow_of(InboundKind::Http, Address::new(host, port));
+        assert!(engine.match_tcp(&ordinary), "{host}:{port}");
+        let mut own = ordinary.clone();
+        own.meta.inbound.host = true;
+        assert!(!engine.match_tcp(&own), "{host}:{port}");
+    }
+}
+
+#[tokio::test]
 async fn drops_quic_to_listed_hosts() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({"enable": true, "hostname": ["example.test"]}));
     let interceptor = rig.mitm.interceptor();
     assert!(interceptor.drop_quic(&flow("example.test", 443)));
@@ -726,7 +805,7 @@ async fn drops_quic_to_listed_hosts() {
 
 #[tokio::test]
 async fn offers_http2_to_clients_only_when_asked_and_reaches_servers_over_it() {
-    let (server, rig) = rig(echo(), true, &["h2", "http/1.1"]).await;
+    let (server, rig) = rig(api_or_echo(), true, &["h2", "http/1.1"]).await;
     rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -799,7 +878,7 @@ async fn grpc_bodies_are_left_untouched() {
 
 #[tokio::test]
 async fn a_connection_dropped_before_decrypting_lists_as_plain() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
     );
@@ -815,7 +894,7 @@ async fn a_connection_dropped_before_decrypting_lists_as_plain() {
 
 #[tokio::test]
 async fn widens_a_bare_entry_to_a_port_it_sniffed_a_name_on() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({"enable": true, "hostname": ["example.test", "-skip.test"]}));
     let engine = rig.mitm.engine().unwrap();
     let mut sniffed = flow_of(InboundKind::Tun, Address::new("203.0.113.7", 8443));
@@ -843,7 +922,7 @@ async fn rewrites_plain_http_without_decrypting_tls() {
         }
         config
     };
-    let server = start_server(false, &[], echo()).await;
+    let server = start_server(false, &[], api_or_echo()).await;
     let without_ca = crate::testing::rig_without_ca(&server, None);
     without_ca.config(config(true));
     let decrypt_off = rig_for(&server, None);
@@ -865,7 +944,7 @@ async fn rewrites_plain_http_without_decrypting_tls() {
 
 #[tokio::test]
 async fn reads_plain_http_to_any_host_while_a_rule_acts_on_requests() {
-    let server = start_server(false, &[], echo()).await;
+    let server = start_server(false, &[], api_or_echo()).await;
     let rig = rig_for(&server, None);
     rig.config(json!({"enable": true, "hostname": ["listed.test"]}));
     let engine = rig.mitm.engine().unwrap();
@@ -891,7 +970,7 @@ async fn reads_plain_http_to_any_host_while_a_rule_acts_on_requests() {
 
 #[tokio::test]
 async fn plain_http_leaves_an_excluded_host_alone() {
-    let server = start_server(false, &[], echo()).await;
+    let server = start_server(false, &[], api_or_echo()).await;
     let rig = rig_for(&server, None);
     rig.config(json!({
         "enable": true,
@@ -907,7 +986,7 @@ async fn plain_http_leaves_an_excluded_host_alone() {
 
 #[tokio::test]
 async fn plain_http_to_an_unlisted_host_is_not_peeked_without_a_rule() {
-    let server = start_server(false, &[], echo()).await;
+    let server = start_server(false, &[], api_or_echo()).await;
     let rig = rig_for(&server, None);
     rig.config(json!({"enable": true, "hostname": ["listed.test"]}));
     tokio::time::pause();
@@ -929,7 +1008,7 @@ async fn plain_http_to_an_unlisted_host_is_not_peeked_without_a_rule() {
 
 #[tokio::test]
 async fn the_certificate_cache_follows_the_limit() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(
         json!({"enable": true, "hostname": ["example.test"], "limits": {"certificate-cache": 2}}),
     );
@@ -942,7 +1021,7 @@ async fn the_certificate_cache_follows_the_limit() {
 
 #[tokio::test]
 async fn a_full_body_buffer_passes_bodies_on() {
-    let (_server, rig) = rig(echo(), true, &["http/1.1"]).await;
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({
         "enable": true,
         "hostname": ["example.test"],
@@ -1259,7 +1338,7 @@ async fn plain_http_cost() {
         ticks * 10_000
     }
     let rounds: usize = std::env::var("MM_ROUNDS").map_or(5000, |n| n.parse().unwrap());
-    let server = start_server(false, &[], echo()).await;
+    let server = start_server(false, &[], api_or_echo()).await;
     let plain = rig_for(&server, None);
     plain.config(json!({"enable": true, "hostname": ["listed.test"]}));
     let ruled = rig_for(&server, None);
@@ -1353,7 +1432,7 @@ async fn head_rewrite_cost() {
         ticks * 10_000
     }
     let rounds: usize = std::env::var("MM_ROUNDS").map_or(5000, |n| n.parse().unwrap());
-    let server = start_server(false, &[], echo()).await;
+    let server = start_server(false, &[], api_or_echo()).await;
     let arms = [
         (
             "plain",
@@ -1404,5 +1483,422 @@ async fn head_rewrite_cost() {
         "MM-COST added: conditions {:.1}, whole head {:.1} CPU-us",
         costs[1] - costs[0],
         costs[2] - costs[0]
+    );
+}
+
+/// Takes requests on one connection and answers each with `ok`; `closed` is set once the
+/// connection ends.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a loopback origin outside the core"
+)]
+async fn keep_alive_origin() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = closed.clone();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => seen.extend_from_slice(&buf[..count]),
+            }
+            while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                seen.drain(..end + 4);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await;
+            }
+        }
+        flag.store(true, Ordering::SeqCst);
+    });
+    (addr, closed)
+}
+
+#[tokio::test]
+async fn the_upstream_of_a_session_still_open_closes_when_the_engine_stops() {
+    let (_server, rig) = rig(api_or_echo(), false, &[]).await;
+    let tracker = tokio_util::task::TaskTracker::new();
+    let stop = tokio_util::sync::CancellationToken::new();
+    rig.config_on(
+        json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "url-rewrite": [r"^http://example\.test/ad _ reject-dict"],
+        }),
+        concord_common::Tasks::current(tracker.clone(), stop.clone()),
+    );
+    let (origin, closed) = keep_alive_origin().await;
+    rig.dialer.route("example.test", origin);
+    let mut client = Client::plain(&rig, "example.test", 80).await;
+    assert_eq!(client.get("/x").await.text(), "ok");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!closed.load(Ordering::SeqCst));
+
+    stop.cancel();
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("the session's tasks outlived the stop");
+    eventually(|| closed.load(Ordering::SeqCst)).await;
+    drop(client);
+}
+
+#[tokio::test]
+async fn an_h2_stream_held_on_its_upstream_ends_when_the_client_leaves() {
+    use http_body_util::{BodyExt, StreamBody};
+
+    let service: Service = Arc::new(|_request| {
+        Box::pin(async move {
+            let held = futures_util::stream::pending::<
+                Result<hyper::body::Frame<bytes::Bytes>, std::io::Error>,
+            >();
+            http::Response::builder()
+                .body(StreamBody::new(held).boxed())
+                .unwrap()
+        })
+    });
+    let server = start_service(&["h2"], service).await;
+    let rig = rig_for(&server, None);
+    let tracker = tokio_util::task::TaskTracker::new();
+    rig.config_on(
+        json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+            "h2": true,
+        }),
+        concord_common::Tasks::current(tracker.clone(), Default::default()),
+    );
+    let client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let Wire::H2(sender) = &client.wire else {
+        panic!("not h2")
+    };
+    let request = http::Request::builder()
+        .uri("https://example.test/held")
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let response =
+        tokio::time::timeout(Duration::from_secs(5), sender.clone().send_request(request))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!tracker.is_empty());
+
+    drop(response);
+    drop(client);
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("a stream outlived its client");
+}
+
+#[tokio::test]
+async fn a_relay_ends_when_its_ca_is_retired() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let tracker = tokio_util::task::TaskTracker::new();
+    rig.config_on(
+        json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true}),
+        concord_common::Tasks::current(tracker.clone(), Default::default()),
+    );
+    let (near, _offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+    let connector =
+        tokio_rustls::TlsConnector::from(crate::testing::client_config(&rig.root, &["http/1.1"]));
+    let mut tls = connector.connect(name, near).await.unwrap();
+    tls.write_all(b"GET /socket HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+    tls.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    tls.read_exact(&mut echoed).await.unwrap();
+
+    rig.mitm.generate_certificate().unwrap();
+    let mut rest = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut rest)).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "the relay outlived its CA: {read:?}"
+    );
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("the session's tasks outlived its CA");
+}
+
+#[tokio::test]
+async fn a_finished_session_ends_the_tasks_that_still_hold_it() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let tracker = tokio_util::task::TaskTracker::new();
+    rig.config_on(
+        json!({"enable": true, "hostname": ["example.test"]}),
+        concord_common::Tasks::current(tracker.clone(), Default::default()),
+    );
+    let core = rig.mitm.engine().unwrap().core.clone();
+    let session = crate::session::Session::new(
+        core,
+        crate::session::Scheme::Http,
+        "example.test".into(),
+        flow("example.test", 80),
+    );
+    let holder = session.clone();
+    session.spawn_relay(async move {
+        let _session = holder;
+        std::future::pending::<()>().await
+    });
+    let (client, server) = tokio::io::duplex(64);
+    drop(client);
+    let retired = tokio_util::sync::CancellationToken::new();
+    retired.cancel();
+    session.serve(server, false, Some(retired)).await;
+    drop(session);
+
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("a task holding the session outlived it");
+}
+
+fn section(rewrite: &str) -> serde_json::Value {
+    json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "h2": true,
+        "url-rewrite": [format!(r"^https://example\.test/{rewrite} _ reject")],
+    })
+}
+
+fn closed(client: &Client) -> bool {
+    match &client.wire {
+        Wire::H1(sender) => sender.is_closed(),
+        Wire::H2(sender) => sender.is_closed(),
+    }
+}
+
+fn held_origin() -> (Service, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let service: Service = {
+        let (entered, release) = (entered.clone(), release.clone());
+        Arc::new(move |_request| {
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                http::Response::builder().body(full_body("done")).unwrap()
+            })
+        })
+    };
+    (service, entered, release)
+}
+
+#[tokio::test]
+async fn a_replaced_engine_closes_its_idle_sessions_and_is_dropped() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(section("a"));
+    let old = Arc::downgrade(&rig.mitm.engine().unwrap().core);
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/x").await.status, 200);
+
+    rig.config(section("b"));
+    eventually(|| closed(&client)).await;
+    eventually(|| old.upgrade().is_none()).await;
+}
+
+#[tokio::test]
+async fn an_apply_of_the_same_section_leaves_the_sessions_open() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(section("a"));
+    let old = Arc::downgrade(&rig.mitm.engine().unwrap().core);
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/x").await.status, 200);
+
+    rig.config(section("a"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!closed(&client));
+    assert_eq!(client.get("/y").await.status, 200);
+    assert!(old.upgrade().is_some());
+}
+
+#[tokio::test]
+async fn turning_mitm_off_closes_the_idle_sessions() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(section("a"));
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/x").await.status, 200);
+
+    rig.config(json!({"enable": false}));
+    eventually(|| closed(&client)).await;
+}
+
+#[tokio::test]
+async fn a_request_under_way_when_its_engine_is_replaced_is_answered_in_full() {
+    let (service, entered, release) = held_origin();
+    let server = start_service(&["http/1.1"], service).await;
+    let rig = rig_for(&server, None);
+    rig.config(section("a"));
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let request = client.request("GET", "/slow", &[], "");
+    let pending = tokio::spawn(async move {
+        let answer = client.send(request).await;
+        (client, answer)
+    });
+    entered.notified().await;
+
+    rig.config(section("b"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.notify_one();
+    let (client, answer) = pending.await.unwrap();
+    assert_eq!(answer.unwrap().text(), "done");
+    eventually(|| closed(&client)).await;
+}
+
+#[tokio::test]
+async fn an_h2_client_of_a_replaced_engine_gets_goaway_and_its_open_stream_finishes() {
+    use http_body_util::BodyExt;
+
+    let (service, entered, release) = held_origin();
+    let server = start_service(&["h2"], service).await;
+    let rig = rig_for(&server, None);
+    rig.config(section("a"));
+    let client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let Wire::H2(sender) = &client.wire else {
+        panic!("not h2")
+    };
+    let get = |path: &str| {
+        http::Request::builder()
+            .uri(format!("https://example.test{path}"))
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap()
+    };
+    let mut first = sender.clone();
+    let open = tokio::spawn(async move { first.send_request(get("/slow")).await });
+    entered.notified().await;
+
+    rig.config(section("b"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(2),
+        sender.clone().send_request(get("/next")),
+    )
+    .await
+    .expect("a new stream after GOAWAY hung");
+    assert!(refused.is_err(), "a stream opened after GOAWAY was served");
+
+    release.notify_one();
+    let response = open.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"done");
+    eventually(|| closed(&client)).await;
+}
+
+#[tokio::test]
+async fn a_websocket_keeps_its_replaced_engine_until_it_closes() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(section("a"));
+    let old = Arc::downgrade(&rig.mitm.engine().unwrap().core);
+    let (near, _offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+    let connector =
+        tokio_rustls::TlsConnector::from(crate::testing::client_config(&rig.root, &["http/1.1"]));
+    let mut tls = connector.connect(name, near).await.unwrap();
+    tls.write_all(b"GET /socket HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+
+    rig.config(section("b"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tls.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    tls.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping");
+    assert!(old.upgrade().is_some());
+
+    drop(tls);
+    eventually(|| old.upgrade().is_none()).await;
+}
+
+#[tokio::test]
+async fn an_address_token_leaves_a_connection_with_no_name_but_its_address() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(
+        json!({"enable": true, "hostname": ["-<ip-address>, *"], "skip-server-cert-verify": true}),
+    );
+    let bare = flow_of(InboundKind::Tun, Address::new("203.0.113.9", 443));
+    let wire = hello("203.0.113.9", &["http/1.1"]);
+    assert_eq!(declined(&rig, bare.clone(), &wire).await, wire);
+
+    let mut client = Client::tls_flow(&rig, bare, "example.test", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/p").await.text(), "example.test|/p||");
+}
+
+#[tokio::test]
+async fn a_disabled_hostname_is_taken_out_of_the_list_as_written() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["a.test, b.test, *.c.test"],
+        "hostname-disabled": ["b.test, x.c.test"],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let engine = rig.mitm.engine().unwrap();
+    assert!(engine.match_tcp(&flow("a.test", 443)));
+    assert!(!engine.match_tcp(&flow("b.test", 443)));
+    assert!(
+        engine.match_tcp(&flow("x.c.test", 443)),
+        "only an entry written the same is taken out"
+    );
+}
+
+#[tokio::test]
+async fn header_rewrite_comes_before_the_url_rewrite_as_in_surge() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "url-rewrite": [r"^https://example\.test/old https://example.test/new"],
+        "header-rewrite": [r"http-request ^https://example\.test/old header-add X-Added yes"],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get("/old").await.text(),
+        "example.test|/new|yes|",
+        "the header rewrite matched the URL the client asked for"
     );
 }

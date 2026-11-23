@@ -1,4 +1,7 @@
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
 
 use concord_config::mitm::text::{decode_base64, quote};
 use concord_config::mitm::{
@@ -12,13 +15,36 @@ use crate::heads::{HeadConditions, Heads};
 use crate::jq::{Jq, JqOutcome};
 use crate::pattern::Pattern;
 use crate::script::{Script, ScriptKind};
-use crate::view::LineView;
+use crate::view::{HeaderAction, LineView};
 
 pub(crate) use concord_config::mitm::UrlAction;
 
+mod index;
 mod views;
 
 const TINY_GIF_BASE64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+/// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
+/// answering it from disk would take its whole size per answer anyway.
+pub(crate) const LOCAL_PIECE: usize = 32 << 10;
+
+/// A `map-local` or `request-body-mock` body.
+#[derive(Debug, Clone)]
+pub enum LocalBody {
+    Bytes(Bytes),
+    /// A file in the resources directory larger than [LOCAL_PIECE], read at each answer.
+    File(PathBuf),
+}
+
+#[cfg(test)]
+impl LocalBody {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            LocalBody::Bytes(bytes) => bytes,
+            LocalBody::File(_) => &[],
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct UrlRewrite {
@@ -27,6 +53,8 @@ pub struct UrlRewrite {
     head: Option<Pattern>,
     pub replacement: String,
     pub action: UrlAction,
+    /// The module whose line it is; none for the profile's own.
+    pub(crate) module: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -46,6 +74,8 @@ pub struct HeaderRewrite {
     pattern: Pattern,
     conditions: HeadConditions,
     edit: HeaderEdit,
+    /// The module whose line it is; none for the profile's own.
+    pub(crate) module: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -66,6 +96,8 @@ pub struct BodyRewrite {
     pattern: Pattern,
     conditions: HeadConditions,
     action: BodyAction,
+    /// The module whose line it is; none for the profile's own.
+    pub(crate) module: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -74,18 +106,33 @@ pub struct MapLocal {
     conditions: HeadConditions,
     pub status: StatusCode,
     pub header: HeaderMap,
-    pub body: Vec<u8>,
+    pub body: LocalBody,
+    /// The module whose line it is; none for the profile's own.
+    pub(crate) module: Option<Arc<str>>,
 }
 
 #[derive(Debug, Default)]
 pub struct Rules {
     pub(crate) url_rewrites: Vec<UrlRewrite>,
     pub(crate) header_rewrites: Vec<HeaderRewrite>,
-    pub(crate) body_rewrites: Vec<std::sync::Arc<BodyRewrite>>,
+    pub(crate) body_rewrites: Vec<Arc<BodyRewrite>>,
     pub(crate) map_locals: Vec<MapLocal>,
     /// Loon's `mock-request-body`: bodies a request goes upstream with instead of its own.
     pub(crate) request_mocks: Vec<MapLocal>,
-    pub(crate) scripts: Vec<std::sync::Arc<Script>>,
+    pub(crate) scripts: Vec<Arc<Script>>,
+    indexes: index::Indexes,
+}
+
+impl UrlRewrite {
+    pub(crate) fn source(&self) -> &str {
+        self.pattern.source()
+    }
+}
+
+impl MapLocal {
+    pub(crate) fn source(&self) -> &str {
+        self.pattern.source()
+    }
 }
 
 pub fn tiny_gif() -> Vec<u8> {
@@ -98,6 +145,7 @@ pub(crate) fn compile_url_rewrite(def: &UrlRewriteDef) -> Result<UrlRewrite, Lin
         head: def.head.as_deref().map(Pattern::new).transpose()?,
         replacement: def.replacement.clone(),
         action: def.action,
+        module: None,
     })
 }
 
@@ -118,7 +166,20 @@ pub(crate) fn compile_header_rewrite(def: &HeaderRewriteDef) -> Result<HeaderRew
         pattern: Pattern::new(&def.pattern)?,
         conditions: HeadConditions::compile(&def.conditions)?,
         edit,
+        module: None,
     })
+}
+
+impl HeaderEdit {
+    fn action(&self) -> HeaderAction {
+        match self {
+            HeaderEdit::Add(..) => HeaderAction::Add,
+            HeaderEdit::Del(_) => HeaderAction::Del,
+            HeaderEdit::Replace(..) => HeaderAction::Replace,
+            HeaderEdit::ReplaceRegex(..) => HeaderAction::ReplaceRegex,
+            HeaderEdit::Text(..) => HeaderAction::TextReplace,
+        }
+    }
 }
 
 impl HeaderRewrite {
@@ -170,7 +231,10 @@ impl HeaderRewrite {
     }
 }
 
-pub(crate) fn compile_body_rewrite(def: &BodyRewriteDef) -> Result<BodyRewrite, LineError> {
+pub(crate) fn compile_body_rewrite(
+    def: &BodyRewriteDef,
+    resources: &Path,
+) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
         BodyActionDef::Replace(pairs) => BodyAction::Replace(
             pairs
@@ -184,12 +248,20 @@ pub(crate) fn compile_body_rewrite(def: &BodyRewriteDef) -> Result<BodyRewrite, 
                 .collect::<Result<_, LineError>>()?,
         ),
         BodyActionDef::Jq(expression) => BodyAction::Jq(Jq::compile(expression)?),
+        BodyActionDef::JqFile(name) => {
+            let code = read_resource(resources, "jq file", name)?;
+            let code = String::from_utf8(code).map_err(|_| {
+                LineError::resource(format!("jq file {} is not UTF-8", quote(name)))
+            })?;
+            BodyAction::Jq(Jq::compile(&code)?)
+        }
     };
     Ok(BodyRewrite {
         response: def.response,
         pattern: Pattern::new(&def.pattern)?,
         conditions: HeadConditions::compile(&def.conditions)?,
         action,
+        module: None,
     })
 }
 
@@ -242,6 +314,13 @@ fn is_local(name: &str) -> bool {
 }
 
 pub(crate) fn read_resource(dir: &Path, param: &str, name: &str) -> Result<Vec<u8>, LineError> {
+    let (path, _) = resource_file(dir, param, name)?;
+    std::fs::read(&path)
+        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))
+}
+
+/// The path and length of a regular file in the resources directory.
+fn resource_file(dir: &Path, param: &str, name: &str) -> Result<(PathBuf, u64), LineError> {
     if !is_local(name) {
         return Err(LineError::resource(format!(
             "{param} {} is not a file in the resources directory",
@@ -263,8 +342,19 @@ pub(crate) fn read_resource(dir: &Path, param: &str, name: &str) -> Result<Vec<u
             quote(name)
         )));
     }
-    std::fs::read(&path)
-        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))
+    Ok((path, info.len()))
+}
+
+fn local_file(dir: &Path, name: &str) -> Result<LocalBody, LineError> {
+    let (path, len) = resource_file(dir, "data", name)?;
+    let unreadable = |_| LineError::resource(format!("data {} cannot be read", quote(name)));
+    if len <= LOCAL_PIECE as u64 {
+        return std::fs::read(&path)
+            .map(|bytes| LocalBody::Bytes(bytes.into()))
+            .map_err(unreadable);
+    }
+    std::fs::File::open(&path).map_err(unreadable)?;
+    Ok(LocalBody::File(path))
 }
 
 /// A `map-local` or `request-body-mock` line's rule, its body read from the resources
@@ -274,10 +364,19 @@ pub(crate) fn compile_map_local(
     resources: &Path,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
-        MapLocalBody::Text => def.data.as_bytes().to_vec(),
-        MapLocalBody::TinyGif => tiny_gif(),
-        MapLocalBody::Base64(bytes) => bytes.clone(),
-        MapLocalBody::File => read_resource(resources, "data", &def.data)?,
+        MapLocalBody::Text => LocalBody::Bytes(Bytes::copy_from_slice(def.data.as_bytes())),
+        MapLocalBody::TinyGif => LocalBody::Bytes(tiny_gif().into()),
+        MapLocalBody::Base64(bytes) => LocalBody::Bytes(bytes.clone().into()),
+        MapLocalBody::File { base64: false } => local_file(resources, &def.data)?,
+        MapLocalBody::File { base64: true } => {
+            let text = read_resource(resources, "data", &def.data)?;
+            let text = String::from_utf8_lossy(&text);
+            LocalBody::Bytes(
+                decode_base64(text.trim())
+                    .map_err(|err| err.within("data"))?
+                    .into(),
+            )
+        }
     };
     let mut header = def.header.clone();
     if !header.contains_key(CONTENT_TYPE) {
@@ -289,6 +388,7 @@ pub(crate) fn compile_map_local(
         status: def.status,
         header,
         body,
+        module: None,
     };
     let data = match def.body {
         MapLocalBody::TinyGif => "",
@@ -310,7 +410,10 @@ pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineErro
 
 #[cfg(test)]
 pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
-    compile_body_rewrite(&concord_config::mitm::parse_body_rewrite(line)?)
+    compile_body_rewrite(
+        &concord_config::mitm::parse_body_rewrite(line)?,
+        Path::new(""),
+    )
 }
 
 #[cfg(test)]
@@ -325,10 +428,12 @@ pub(crate) fn parse_map_local(
     )
 }
 
-fn first_local<'r>(rules: &'r [MapLocal], url: &str, heads: &Heads<'_>) -> Option<&'r MapLocal> {
-    rules
-        .iter()
-        .find(|rule| rule.pattern.is_match(url) && heads.allow(&rule.conditions))
+fn first_local<'r>(
+    mut rules: impl Iterator<Item = &'r MapLocal>,
+    url: &str,
+    heads: &Heads<'_>,
+) -> Option<&'r MapLocal> {
+    rules.find(|rule| rule.pattern.is_match(url) && heads.allow(&rule.conditions))
 }
 
 impl Rules {
@@ -351,7 +456,7 @@ impl Rules {
         url: &str,
         heads: &Heads<'_>,
     ) -> Option<(&UrlRewrite, String)> {
-        for rule in &self.url_rewrites {
+        for rule in self.url_rewrite_candidates(url) {
             if !rule.pattern.is_match(url) || !heads.request_allows(rule.head.as_ref()) {
                 continue;
             }
@@ -365,11 +470,11 @@ impl Rules {
     }
 
     pub(crate) fn map_local(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
-        first_local(&self.map_locals, url, heads)
+        first_local(self.map_local_candidates(url), url, heads)
     }
 
     pub(crate) fn request_mock(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
-        first_local(&self.request_mocks, url, heads)
+        first_local(self.request_mock_candidates(url), url, heads)
     }
 
     /// The header rewrites for an exchange, picked before any of them runs so that each
@@ -380,8 +485,7 @@ impl Rules {
         response: bool,
         heads: &Heads<'_>,
     ) -> Vec<&HeaderRewrite> {
-        self.header_rewrites
-            .iter()
+        self.header_rewrite_candidates(url)
             .filter(|rule| rule.response == response && rule.pattern.is_match(url))
             .filter(|rule| heads.allow(&rule.conditions))
             .collect()
@@ -392,9 +496,8 @@ impl Rules {
         url: &str,
         response: bool,
         heads: &Heads<'_>,
-    ) -> Vec<std::sync::Arc<BodyRewrite>> {
-        self.body_rewrites
-            .iter()
+    ) -> Vec<Arc<BodyRewrite>> {
+        self.body_rewrite_candidates(url)
             .filter(|rule| rule.response == response && rule.pattern.is_match(url))
             .filter(|rule| heads.allow(&rule.conditions))
             .cloned()
@@ -409,8 +512,7 @@ impl Rules {
         response: bool,
         heads: &Heads<'_>,
     ) -> Option<&std::sync::Arc<Script>> {
-        self.scripts
-            .iter()
+        self.script_candidates(url)
             .find(|script| script.matches_http(url, response) && heads.allow(&script.conditions))
     }
 }
@@ -427,37 +529,41 @@ mod tests {
     #[test]
     fn url_rewrite_reads_surge_loon_and_quantumult_x() {
         let cases = [
-            (r"^https?://ad\.com/ _ reject", UrlAction::Reject, ""),
-            (r"^https?://ad\.com/ reject-dict", UrlAction::RejectDict, ""),
+            (r"^https?://ad\.test/ _ reject", UrlAction::Reject, ""),
             (
-                r"^https?://ad\.com/ url reject-img",
+                r"^https?://ad\.test/ reject-dict",
+                UrlAction::RejectDict,
+                "",
+            ),
+            (
+                r"^https?://ad\.test/ url reject-img",
                 UrlAction::RejectImg,
                 "",
             ),
             (
-                r"^https?://ad\.com/ url 302 https://b.com/",
+                r"^https?://ad\.test/ url 302 https://b.test/",
                 UrlAction::Redirect302,
-                "https://b.com/",
+                "https://b.test/",
             ),
             (
-                r"^https?://ad\.com/ 302 https://b.com/",
+                r"^https?://ad\.test/ 302 https://b.test/",
                 UrlAction::Redirect302,
-                "https://b.com/",
+                "https://b.test/",
             ),
             (
-                r"^http://a\.com/(.*) http://b.com/$1 307",
+                r"^http://a\.test/(.*) http://b.test/$1 307",
                 UrlAction::Redirect307,
-                "http://b.com/$1",
+                "http://b.test/$1",
             ),
             (
-                r"^http://a\.com http://b.com",
+                r"^http://a\.test http://b.test",
                 UrlAction::Header,
-                "http://b.com",
+                "http://b.test",
             ),
             (
-                r"^http://a\.com http://b.com header",
+                r"^http://a\.test http://b.test header",
                 UrlAction::Header,
-                "http://b.com",
+                "http://b.test",
             ),
         ];
         for (line, action, replacement) in cases {
@@ -502,17 +608,17 @@ mod tests {
     #[test]
     fn rewrite_url_replaces_the_match_and_stops_at_the_first_rule() {
         let rules = rules_with(&[
-            r"^http://www\.google\.cn http://www.google.com",
-            r"^http://www\.google\.cn _ reject",
-            r"^https://a\.com/(\w+)/(\d+) https://b.com/$2/$1 302",
+            r"^http://www\.a\.test http://www.b.test",
+            r"^http://www\.a\.test _ reject",
+            r"^https://a\.test/(\w+)/(\d+) https://b.test/$2/$1 302",
         ]);
         let (rule, replaced) =
-            rewrite_with(&rules, "http://www.google.cn/search?q=x", String::new).unwrap();
+            rewrite_with(&rules, "http://www.a.test/search?q=x", String::new).unwrap();
         assert_eq!(rule.action, UrlAction::Header);
-        assert_eq!(replaced, "http://www.google.com/search?q=x");
-        let (_, replaced) = rewrite_with(&rules, "https://a.com/item/42", String::new).unwrap();
-        assert_eq!(replaced, "https://b.com/42/item");
-        assert!(rewrite_with(&rules, "https://c.com/", String::new).is_none());
+        assert_eq!(replaced, "http://www.b.test/search?q=x");
+        let (_, replaced) = rewrite_with(&rules, "https://a.test/item/42", String::new).unwrap();
+        assert_eq!(replaced, "https://b.test/42/item");
+        assert!(rewrite_with(&rules, "https://c.test/", String::new).is_none());
     }
 
     #[test]
@@ -574,13 +680,13 @@ mod tests {
     #[test]
     fn header_rewrite_actions() {
         let lines = [
-            r"http-request ^https://a\.com header-add X-Added one",
-            r"^https://a\.com header-add User-Agent Mozilla/5.0 (iPhone; CPU OS 18_0)",
-            r"http-request ^https://a\.com header-del Cookie",
-            r"http-request ^https://a\.com header-replace Accept text/html",
-            r"http-request ^https://a\.com header-replace Missing value",
-            r"http-request ^https://a\.com header-replace-regex Referer http https",
-            r"http-response ^https://a\.com header-del Set-Cookie",
+            r"http-request ^https://a\.test header-add X-Added one",
+            r"^https://a\.test header-add User-Agent Mozilla/5.0 (iPhone; CPU OS 18_0)",
+            r"http-request ^https://a\.test header-del Cookie",
+            r"http-request ^https://a\.test header-replace Accept text/html",
+            r"http-request ^https://a\.test header-replace Missing value",
+            r"http-request ^https://a\.test header-replace-regex Referer http https",
+            r"http-response ^https://a\.test header-del Set-Cookie",
         ];
         let mut rules = Rules::default();
         for line in lines {
@@ -591,10 +697,10 @@ mod tests {
         let mut header = headers(&[
             ("cookie", "a=b"),
             ("accept", "*/*"),
-            ("referer", "http://a.com/x"),
+            ("referer", "http://a.test/x"),
             ("set-cookie", "c=d"),
         ]);
-        let picked = rules.header_rewrites_for("https://a.com/", false, &Heads::new(None, None));
+        let picked = rules.header_rewrites_for("https://a.test/", false, &Heads::new(None, None));
         assert_eq!(
             picked
                 .into_iter()
@@ -614,7 +720,7 @@ mod tests {
             Some("Mozilla/5.0 (iPhone; CPU OS 18_0)")
         );
         assert_eq!(get("accept").as_deref(), Some("text/html"));
-        assert_eq!(get("referer").as_deref(), Some("https://a.com/x"));
+        assert_eq!(get("referer").as_deref(), Some("https://a.test/x"));
         assert_eq!(get("set-cookie").as_deref(), Some("c=d"));
         assert_eq!(get("cookie"), None);
         assert_eq!(header.len(), 5);
@@ -623,10 +729,10 @@ mod tests {
     #[test]
     fn head_conditions_read_each_head_once_and_only_past_the_url() {
         let lines = [
-            r"http-response ^https://a\.com/ response-head ^HTTP/\S+\s200\s request-head ^POST\s header-add X-A 1",
-            r"http-response ^https://a\.com/ request-head ^POST\s header-add X-B 1",
-            r"http-response ^https://b\.com/ request-head ^GET header-add X-C 1",
-            r"http-response ^https://a\.com/ header-del X-D",
+            r"http-response ^https://a\.test/ response-head ^HTTP/\S+\s200\s request-head ^POST\s header-add X-A 1",
+            r"http-response ^https://a\.test/ request-head ^POST\s header-add X-B 1",
+            r"http-response ^https://b\.test/ request-head ^GET header-add X-C 1",
+            r"http-response ^https://a\.test/ header-del X-D",
         ];
         let mut rules = Rules::default();
         for line in lines {
@@ -643,7 +749,7 @@ mod tests {
             let response = || response.to_string();
             rules
                 .header_rewrites_for(
-                    "https://a.com/x",
+                    "https://a.test/x",
                     true,
                     &Heads::new(Some(&request), Some(&response)),
                 )
@@ -668,7 +774,7 @@ mod tests {
         );
         assert_eq!(
             rules
-                .header_rewrites_for("https://a.com/x", true, &Heads::new(None, None))
+                .header_rewrites_for("https://a.test/x", true, &Heads::new(None, None))
                 .len(),
             3,
             "a head not known yet lets its condition pass"
@@ -678,7 +784,7 @@ mod tests {
             built.set(built.get() + 1);
             String::new()
         };
-        rules.header_rewrites_for("https://c.com/", true, &Heads::new(Some(&request), None));
+        rules.header_rewrites_for("https://c.test/", true, &Heads::new(Some(&request), None));
         assert_eq!(
             built.get(),
             0,
@@ -689,7 +795,7 @@ mod tests {
     #[test]
     fn head_conditions_and_whole_head_rewrites_parse() {
         let rule = parse_header_rewrite(
-            r#"^https://a\.com/ header-text-replace "(\r\n)User-Agent:[^\r]*(\r\n)" "$1User-Agent: app$2""#,
+            r#"^https://a\.test/ header-text-replace "(\r\n)User-Agent:[^\r]*(\r\n)" "$1User-Agent: app$2""#,
         )
         .unwrap();
         assert!(rule.whole_head().is_some());
@@ -727,7 +833,7 @@ mod tests {
         let mut rules = Rules::default();
         rules.map_locals.push(
             local(
-                r#"^https://a\.com/ request-head ^POST\s data-type=text data="{}""#,
+                r#"^https://a\.test/ request-head ^POST\s data-type=text data="{}""#,
                 nowhere,
             )
             .unwrap(),
@@ -736,12 +842,12 @@ mod tests {
         let get = || "GET / HTTP/1.1\r\n\r\n".to_string();
         assert!(
             rules
-                .map_local("https://a.com/", &Heads::new(Some(&post), None))
+                .map_local("https://a.test/", &Heads::new(Some(&post), None))
                 .is_some()
         );
         assert!(
             rules
-                .map_local("https://a.com/", &Heads::new(Some(&get), None))
+                .map_local("https://a.test/", &Heads::new(Some(&get), None))
                 .is_none()
         );
         for line in [
@@ -759,8 +865,8 @@ mod tests {
     #[test]
     fn header_rewrite_keeps_framing_headers() {
         for line in [
-            r"^https://a\.com header-del Content-Length",
-            r"http-response ^https://a\.com header-replace transfer-encoding chunked",
+            r"^https://a\.test header-del Content-Length",
+            r"http-response ^https://a\.test header-replace transfer-encoding chunked",
         ] {
             assert!(parse_header_rewrite(line).is_err(), "{line}");
         }
@@ -769,7 +875,7 @@ mod tests {
     #[test]
     fn body_rewrite_chains_pairs() {
         let rule = parse_body_rewrite(
-            r#"http-response ^https://a\.com "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
+            r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
         let got = rule.apply("{\"ad\":true}\nline\nkeep line".to_string());
@@ -788,32 +894,48 @@ mod tests {
     fn map_local_parameters() {
         let nowhere = Path::new("/nonexistent-resources");
         let rule = local(
-            r#"^https://a\.com/json data-type=text data="{\"ok\":1}" status-code=500 header="Content-Type:application/json|X-A:b""#,
+            r#"^https://a\.test/json data-type=text data="{\"ok\":1}" status-code=500 header="Content-Type:application/json|X-A:b""#,
             nowhere,
         )
         .unwrap();
-        assert_eq!(rule.body, br#"{"ok":1}"#);
+        assert_eq!(rule.body.bytes(), br#"{"ok":1}"#);
         assert_eq!(rule.status.as_u16(), 500);
         assert_eq!(rule.header.get("content-type").unwrap(), "application/json");
         assert_eq!(rule.header.get("x-a").unwrap(), "b");
-        let gif = local(r"^https://a\.com/gif data-type=tiny-gif", nowhere).unwrap();
+        let gif = local(r"^https://a\.test/gif data-type=tiny-gif", nowhere).unwrap();
         assert_eq!(gif.header.get("content-type").unwrap(), "image/gif");
-        assert!(!gif.body.is_empty());
+        assert!(!gif.body.bytes().is_empty());
         let encoded = local(
-            r#"^https://a\.com/b data-type=base64 data="dGVzdA==" header=WC1COiBj"#,
+            r#"^https://a\.test/b data-type=base64 data="dGVzdA==" header=WC1COiBj"#,
             nowhere,
         )
         .unwrap();
-        assert_eq!(encoded.body, b"test");
+        assert_eq!(encoded.body.bytes(), b"test");
         assert_eq!(encoded.header.get("x-b").unwrap(), "c");
         for line in [
-            r#"^https://a\.com/x data="missing.json""#,
-            r"^https://a\.com/x data-type=text status-code=99",
-            r"^https://a\.com/x data-type=base64 data=%%%",
-            r"^https://a\.com/x novalue",
+            r#"^https://a\.test/x data="missing.json""#,
+            r"^https://a\.test/x data-type=text status-code=99",
+            r"^https://a\.test/x data-type=base64 data=%%%",
+            r"^https://a\.test/x novalue",
         ] {
             assert!(local(line, nowhere).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn map_local_keeps_a_file_of_one_piece_in_memory_and_leaves_a_larger_one_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small"), vec![b's'; LOCAL_PIECE]).unwrap();
+        std::fs::write(dir.path().join("large"), vec![b'l'; LOCAL_PIECE + 1]).unwrap();
+
+        let small = local(r#"^https://a\.test/x data="small""#, dir.path()).unwrap();
+        assert_eq!(small.body.bytes().len(), LOCAL_PIECE);
+        let large = local(r#"^https://a\.test/x data="large""#, dir.path()).unwrap();
+        assert!(
+            matches!(&large.body, LocalBody::File(path) if *path == dir.path().join("large")),
+            "{:?}",
+            large.body
+        );
     }
 
     #[test]
@@ -828,15 +950,15 @@ mod tests {
         std::os::unix::fs::symlink(home.path().join("secret.txt"), resources.join("link.txt"))
             .unwrap();
 
-        let rule = local(r#"^https://a\.com/x data="a.json""#, &resources).unwrap();
-        assert_eq!(rule.body, br#"{"ok":1}"#);
+        let rule = local(r#"^https://a\.test/x data="a.json""#, &resources).unwrap();
+        assert_eq!(rule.body.bytes(), br#"{"ok":1}"#);
         assert_eq!(rule.header.get("content-type").unwrap(), "application/json");
         let rule = local(
-            r#"^https://a\.com/x data-type=file data="sub/b" header="Content-Type:text/x""#,
+            r#"^https://a\.test/x data-type=file data="sub/b" header="Content-Type:text/x""#,
             &resources,
         )
         .unwrap();
-        assert_eq!(rule.body, b"raw");
+        assert_eq!(rule.body.bytes(), b"raw");
         assert_eq!(rule.header.get("content-type").unwrap(), "text/x");
 
         let secret = home.path().join("secret.txt").display().to_string();
@@ -849,7 +971,7 @@ mod tests {
             "sub",
             "",
         ] {
-            let line = format!(r#"^https://a\.com/x data-type=file data="{data}""#);
+            let line = format!(r#"^https://a\.test/x data-type=file data="{data}""#);
             let err = local(&line, &resources).expect_err(data);
             assert!(
                 !err.message.contains(&resources.display().to_string()),

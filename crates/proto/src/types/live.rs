@@ -25,9 +25,9 @@ dto! {
 
     #[derive(Default)]
     pub struct ConnectionWatchParams {
-        /// Send `counters` in the deltas. Default true; a client that shows no
-        /// traffic figures turns them off and the stream carries only opens and
-        /// closes.
+        /// Send the running `counters` in the deltas. Default true; a client
+        /// that shows no traffic figures turns them off and the stream carries
+        /// only opens and closes, each close still with its final totals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub counters: Option<bool>,
         #[serde(flatten)]
@@ -94,8 +94,64 @@ dto! {
         pub rule: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub rule_payload: String,
+        /// The deciding rule's position, from 0, in the list `rule.list` gave for the config
+        /// the connection was routed by. Absent when no rule decided (the final fallback, a
+        /// global or direct mode, a named proxy) or when matching started in a sub-rule list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub rule_index: Option<u32>,
         pub upload: u64,
         pub download: u64,
+        /// Present only on a connection whose dial failed. It is never in `connection.list`;
+        /// `connection.watch` sends it in `opened` and `closed` of the same delta, with zero
+        /// traffic. A route that could not be decided is not reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub failure: Option<ConnectionFailure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timing: Option<ConnectionTiming>,
+        /// The `id`s, in no set order, of the `dns.watch` entries that gave out the destination's
+        /// address: every lookup the core made for it, for the rules and for a DIRECT dial (A and
+        /// AAAA, cache hits included), or the client's query that a redir-host address maps back
+        /// to. A fake-ip address, a `hosts` entry and a node's lookup of its own server have
+        /// none, and neither has a lookup made while nobody watched DNS.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub dns_queries: Vec<u64>,
+    }
+
+    /// When each step of setting the connection up happened, in microseconds after `accepted`.
+    /// A step the connection did not take is absent; all are fixed by the time it is opened.
+    pub struct ConnectionTiming {
+        /// Unix milliseconds when the core accepted the client's flow, which is before `start`.
+        pub accepted: i64,
+        /// The rules' lookup of the destination, or DIRECT's own when the rules did not need one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dns_start: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dns_end: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub routed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dial_start: Option<u32>,
+        /// The first hop's TCP connection is up: the destination's for DIRECT, the node's for a proxy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub connected: Option<u32>,
+        /// The outbound's own TLS or QUIC handshake with its server is done.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tls: Option<u32>,
+        /// The outbound is ready to carry the connection; absent on a failed dial.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dial_end: Option<u32>,
+        /// For a MITM upstream: the TLS handshake with the destination is done.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub target_tls: Option<u32>,
+        /// For a MITM upstream: the client's handshake was answered and its requests are read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub decrypted: Option<u32>,
+    }
+
+    pub struct ConnectionFailure {
+        pub kind: ConnectionFailureKind,
+        /// The error as the core logs it.
+        pub message: String,
     }
 
     pub struct ConnectionSnapshot {
@@ -108,16 +164,34 @@ dto! {
         pub download: u64,
     }
 
+    /// Why a connection ended and when.
+    pub struct ConnectionEnd {
+        pub id: u64,
+        pub reason: ConnectionEndReason,
+        /// Unix milliseconds.
+        pub ended_at: i64,
+        /// The error's text for `timeout`, `reset` and `error`, for display only.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub message: String,
+    }
+
     /// An `opened` entry that a client already has is a repeat and replaces it.
     /// A connection that opened and closed between two batches is in both lists,
-    /// so apply `opened` first and `closed` after.
+    /// so apply `opened` first, then `counters` and `ended`, then `closed`.
     pub struct ConnectionDelta {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub opened: Vec<ConnectionInfo>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub closed: Vec<u64>,
+        /// Totals since each connection opened. Every id in `closed` has an
+        /// entry here with its final totals, whether or not the subscription
+        /// asked for `counters`; the others are only sent when it did, for the
+        /// connections whose traffic moved.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub counters: Vec<ConnectionCounter>,
+        /// Every id in `closed` has an entry here with why it ended.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub ended: Vec<ConnectionEnd>,
     }
 
     pub struct ConnectionCloseParams {
@@ -150,9 +224,15 @@ dto! {
     }
 
     pub struct DnsEntry {
+        /// Counts up from 1 over the core process; a connection's `dnsQueries` names entries by it.
+        #[serde(default)]
+        pub id: u64,
         pub domain: String,
         #[serde(rename = "type")]
         pub query_type: String,
+        /// `app` for a query a client sent the core: to its DNS `listen`, through
+        /// `dns-hijack` or a `dns` outbound. `rule`, `direct` and `proxy` for the core's own
+        /// lookups for a rule, a DIRECT dial and a node's server; `other` for the rest.
         pub initiator: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub upstream: String,
@@ -268,6 +348,37 @@ dto! {
     }
 }
 
+/// Why a dial failed. `dns`: the name had no usable address. `handshake`: the path
+/// to the target opened but the exchange over it failed, as when a proxy server
+/// closes, resets or breaks its protocol. `other` takes the rest, a resolver's own
+/// error among them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionFailureKind {
+    Timeout,
+    Refused,
+    Unreachable,
+    Dns,
+    Handshake,
+    Other,
+}
+
+/// Why a connection ended. `local`, `remote`: that side finished first. `finished`: both
+/// did and nothing tells which first. `core`: the core closed it (`connection.close`, a
+/// config change, a full UDP table, a stop). `failed`: its dial failed, as `failure` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionEndReason {
+    Local,
+    Remote,
+    Finished,
+    Timeout,
+    Reset,
+    Core,
+    Error,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultService {
@@ -319,6 +430,8 @@ pub enum ResourceKind {
     ProxyProvider,
     RuleProvider,
     Geo,
+    /// The remote files of the MITM module of that name.
+    MitmModule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -357,8 +470,31 @@ pub enum CoreEvent {
         url: String,
         value: i32,
     },
-    Fatal {
-        message: String,
+    /// What a MITM script posted with `$notification.post`, sent as it posts.
+    /// None is kept for a watch that comes later, and one a watch has no room
+    /// for ends in a resync like any other event.
+    ScriptNotification {
+        script: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        subtitle: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+        /// What opening it opens: the post's `url`, `open-url` or `openUrl`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        url: String,
+        /// Unix milliseconds when the script posted it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
+        /// The `connection.watch` id of the upstream connection the request went out on, or for
+        /// a request not yet sent to the server its client asked for, the one opened for it.
+        /// Absent for a `rule`, `dns` or cron script, and for a request not yet sent that goes
+        /// to another server or is routed on its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<u64>,
+        /// The `mitm.exchanges` id of the request, while capture is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exchange: Option<i64>,
     },
     /// Sent only to a watch that asked for `state`.
     StateChanged {

@@ -22,6 +22,11 @@ stable `code` and are returned by
 widen exposure are never ignored silently, and keys that name a server's identity (`fingerprint`, `certificate`,
 `reality-opts`) are never dropped while the node keeps working.
 
+A top-level, `dns`, `tun`, `sniffer`, `ntp`, `geox-url` or `profile` key that mihomo does not have is ignored with an
+`unknown_key` warning, where mihomo ignores it silently. A key whose value defines a YAML anchor, such as
+`rule-anchor:` holding `domain: &domain {...}` for rule providers to merge, is a template and is ignored silently, as in
+mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+
 ## Deliberate Differences
 
 | Behaviour | mihomo | Concord |
@@ -30,10 +35,11 @@ widen exposure are never ignored silently, and keys that name a server's identit
 | `listeners`, `tunnels`, `external-controller-tls`, `-unix`, `-pipe`, `external-ui` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
 | `external-controller`, `secret` and `external-controller-cors` | Read from the profile | Read from the profile when Concord runs on its own (`concord run`). An app that embeds Concord sets them itself, and the profile's values are ignored with a warning |
 | Dashboard changes in an app that embeds Concord | mihomo's embedded builds refuse `PUT`/`PATCH /configs` and the geo update | Allowed, except `PUT /configs` and `tun` in `PATCH /configs`, which belong to the app; the app is told of every change so it stays in step |
-| Dial retries | Up to 10 per connection within 5 s | None: one dial per connection, as sing-box does; a failed dial fails the connection |
+| Dial retries | Up to 10 per connection within 5 s | None: one dial per connection, as sing-box does; a failed dial fails the connection. A smart group is the exception: after a node-level failure it redials up to two more of its members within the same 5 s, unless a selection holds it on one member |
 | UDP routing | The first packet from a source decides the route for all its destinations | Each destination is routed by the rules; flows that reach one outbound share its session, so the external mapping stays endpoint-independent. Single-destination protocols such as plain VMess are the exception |
 | `GEOIP` | Reads the mmdb or `GeoIP.dat` | Reads the mmdb only; `geodata-mode: true` and `geox-url.geoip` are ignored with a warning, and a code that only a custom `GeoIP.dat` held does not match. `GEOIP,!cn` negates against the mmdb |
 | `IP-ASN` and `SRC-IP-ASN` without `ASN.mmdb` | The apply downloads the file and fails if the download does | The apply goes ahead; the rules match nothing until the file, fetched in the background and retried, loads, and a `NOT` around one does not turn that into a match |
+| `dns.fake-ip-filter` left out | `dns.msftnsci.com`, `www.msftnsci.com` and `www.msftconnecttest.com`; the first two misspell the domain of Windows' connectivity check, so they never match it | `dns.msftncsi.com`, `www.msftncsi.com` and `www.msftconnecttest.com`, so the check gets a real address |
 | `dns.fallback-filter` left out | `geoip: true`, `geoip-code: CN` | `geoip: false` and no code, so no region is singled out; `geoip: true` without a `geoip-code` skips the GeoIP filter with a warning |
 | The process name of connections the core opens itself (provider updates, health checks, DNS through the tunnel) | `mihomo`, in the connections API, the routing log and `PROCESS-NAME` | `concord` |
 | The hop a node's `dialer-proxy` dials | Listed as a connection of its own, so the bytes count once for it and once for the outer connection | Not listed; the outer connection is listed and its bytes count once |
@@ -45,7 +51,9 @@ widen exposure are never ignored silently, and keys that name a server's identit
 | The replacement text of `override.proxy-name` | .NET rules: `$1x` is group 1 followed by `x` | Rust `regex` rules: `$1x` names a group called `1x`, so write `${1}x` |
 | The TUN keys that choose what is captured: `route-address-set`, `route-exclude-address-set`, `include-uid-range`, `exclude-uid-range`, `exclude-src-port-range`, `exclude-dst-port-range`, `include-android-user`, `include-package`, `exclude-package`, `include-mac-address` and `exclude-mac-address` | Applied | Ignored with a warning that the TUN captures other traffic than the profile says; an app that embeds Concord picks the apps itself |
 | `iptables` | Installs redirect rules on Linux | Ignored with a warning; Concord does not run as a Linux router |
+| `dns.append-system` | Not a key | A Concord key: `true` puts `system://` last in `nameserver` unless the list already has it, after the MITM modules have edited the list, so a module that replaces the list keeps it. An app sets it for its user |
 | Picking a dead `fallback` member | Stores the pick, then tests the member; a connection during the test drops the pick (`adapter/outboundgroup/fallback.go:105-145`) | Stores the pick, then tests the member; a connection during the test uses another member, and the pick stays until the test decides |
+| `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group without its model: a node's score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
 
 TCP JLS does not resume sessions. Its native Hello matches the AES-capable Go jls-tls default
 (the cipher order can differ from Go on CPUs without AES acceleration), including TLS 1.2 in the offer,
@@ -65,11 +73,51 @@ neither the negotiated idle timeout nor a way to change keepalive after connecti
 shorter than twice the keepalive period, an idle connection can close despite keepalive; configure a
 shorter positive keepalive period for that peer. quic-go applies the cap to the negotiated timeout.
 
+ShadowQUIC `zero-rtt` is ignored with a warning: mihomo keeps one TLS session per node and sends 0-RTT data on the
+connections after the first (`adapter/outbound/shadowquic.go:111-115`), but Concord's JLS handshake does not resume
+sessions. TUIC `reduce-rtt` is accepted with no effect, as in mihomo: it dials with `DialEarly`
+(`transport/tuic/common/dial.go:45-46`) but keeps no TLS session to resume, so it never sends 0-RTT data either.
+Hysteria2's initial and maximum receive windows both apply, but quinn keeps one window per stream and per connection
+where quic-go starts at the initial window and grows it up to the maximum: Concord holds the larger of the two from
+the start.
+
 ## Routing
 
 `rematch` outbounds support `target-rematch-name` and `target-sub-rule`, including empty strings that clear a
 previous value. `REMATCH-NAME` matches case-sensitive names separated by `/`. Matching restarts after selecting a
 rematch node, including through a group; unknown sub-rule names use the main rules, and cycles close the flow.
+
+`URL-REGEX` and `USER-AGENT`, which mihomo does not have, match an HTTP request as Surge's do: the first finds its
+regex, read as MITM patterns are, anywhere in the full URL, and the second matches the User-Agent header against a
+case-sensitive `*` and `?` pattern. Either payload may be double-quoted to hold commas. Until a request is read
+they are undecided: they do not match, a `NOT` around one does not turn that into a match, and matching goes on
+to the rules after them.
+
+`SCRIPT,<name>,<policy>`, Surge's, asks the `rule` script of that name, declared in `mitm.script` or a module's
+`[Script]` as `<name> = type=rule,script-path=…`, whether it matches; the script reads Surge's `$request` and
+answers `$done({matched})`, and runs at most once per connection, or per request the MITM engine routes, however
+many rules name it. `requires-resolve` looks up the host first and passes every address found as `dnsResult`.
+Rule and `dns` scripts run two at a time, as Surge's JSC engine does, and wait for a turn within their `timeout`,
+five seconds unless the line sets one; a script that is missing, throws, runs out of time or answers no boolean does
+not match and is logged. A rule naming no declared script loads with a warning and never matches, a module's is
+left out with the reason, and a rule set leaves out its `SCRIPT` lines. Scripts run only while `mitm` is
+enabled, and the core's own connections, a script's requests among them, are not asked about.
+
+A `hosts` entry `script:<name>`, or a module's `[Host]` line `<domain> = script:<name>`, hands the name to the
+`dns` script declared as `<name> = type=dns,script-path=…`, as Surge's `[Host]` does. The script reads `$domain`
+and answers `$done({address})` or `$done({addresses})`, kept for `ttl` seconds when it gives one and asked again
+otherwise, or `$done({server})` or `$done({servers})` to ask those servers over UDP, directly. Queries for one name
+share a run. `$done({})`, a script that throws, runs out of time or is missing, and every run while `mitm` is off
+leave the name to the rest of DNS, and a failure is logged. The lookups for the apps' connections and, with
+`dns.use-hosts`, the queries the DNS listener answers go through the script. The core's own connections, a
+script's requests among them, resolve without `dns` scripts, so a script that reaches a name it answers for does not
+wait on itself. The default timeout equals the query deadline, five seconds, so with the defaults a `dns` script
+that runs out of time fails the query; for it to fall back, set the script's `timeout` below that. An entry naming
+no declared `dns` script is left out with a warning, and a module's with the reason.
+
+Surge's and Loon's REJECT variants are built-in policies: `REJECT-NO-DROP`, `REJECT-TINYGIF`, `REJECT-IMG`,
+`REJECT-DICT`, `REJECT-ARRAY`, `REJECT-200` and `REJECT-VIDEO` reject a connection as `REJECT` does, and keep
+their names in the connection's chain. They are not listed among the proxies.
 
 ## External Controller
 
@@ -110,6 +158,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   with a warning.
 - `profile.store-selected`: Concord does not save the selected nodes itself. The host saves them and hands them back
   with each profile it applies, so the key is accepted and has no effect.
+- `uselightgbm`, `collectdata`, `sample-rate` and `prefer-asn` on a `smart` group, the top-level `lgbm-auto-update`,
+  `lgbm-update-interval` and `lgbm-url`, and `profile.smart-collector-size`: ignored, with a warning when one asks
+  for something, because Concord trains no model, collects no data and does not key nodes by ASN.
 - The `relay` group type, which mihomo also removed; use `dialer-proxy`.
 - Shadowsocks ciphers that only `sing-shadowsocks2` has: `aes-192-gcm`, `aes-192-ccm`, `chacha8-ietf-poly1305`,
   `xchacha8-ietf-poly1305`, `rabbit128-poly1305`, `aegis-128l`, `aegis-256`, `aez-384`, `deoxys-ii-256-128`,
@@ -118,7 +169,12 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - Hysteria `faketcp`; ShadowQUIC over QUIC v2.
 - sing-mux brutal on the client's own socket, which needs a Linux kernel module. The sing-mux exchange is done, so
   the server still paces its sends.
-- A node's `tfo` on macOS and Windows, where it does nothing.
+- A node's `tfo` on Windows, where it does nothing. On macOS it works as in mihomo, which also means a SYN carrying
+  Fast Open data that the path drops is sent again unchanged rather than as a plain SYN, so such a path fails the
+  connection where Linux falls back to an ordinary handshake. With `tfo`, as in mihomo, a dial also counts as
+  connected before its handshake (on macOS always, on Linux once the server's cookie is cached): of several server
+  addresses the first is used, and one that does not answer holds the connection until the system's connect timeout
+  instead of handing over to the next address.
 - SSH RSA host keys. Modern servers offer ed25519; RSA client keys are supported.
 - `global-client-fingerprint`, which mihomo also removed, and a node's `ws-path` and `ws-headers`, which it removed
   in favour of `ws-opts`; a node that writes them gets a warning.
@@ -144,8 +200,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   Local loopback tests cover both IP families, TCP half-close, UDP, remote DNS, reconnect and rejection;
   a live WARP enrollment is not part of those tests. `remote-dns-resolve` currently accepts literal UDP/TCP
   nameservers (L4 requires `tcp://`); encrypted or hostname nameservers are rejected when building the node.
-  The native IP stack implements Cubic/Reno; `bbr`/`bbr3` select Cubic with a warning, and stack mode names use
-  the same native stack. The IP stack keeps the configured MTU; each H3 packet is checked against the current
+  The native IP stack implements Cubic, Reno and BBR (BBR v1 with pacing, as in the TUN); `bbr3` selects Cubic
+  with a warning, and stack mode names use the same native stack. The IP stack keeps the configured MTU; each H3 packet is checked against the current
   QUIC datagram capacity and oversized packets are dropped without retiring the tunnel or returning PMTU ICMP.
   H2 drops received capsules larger than the configured MTU. The `masque-l4` benchmark uses a local H3
   CONNECT peer and covers TCP.
@@ -174,7 +230,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - **TUN:** ICMP echo is forwarded from an unprivileged ICMP socket on Unix and a raw ICMP socket on Windows; only echo
   replies come back, so `traceroute` through the TUN shows no hops. On Linux the TUN uses offload whenever
   the device supports it, whatever `tun.gso` says (mihomo uses it only with `gso: true`); `gso: false` gets a warning
-  that offload stays on. Other platforms have no offload in either core. On Windows
+  that offload stays on. Other platforms have no offload in either core. `tun.congestion-controller` takes `cubic`
+  (the default), `reno` and `bbr`; `bbr` is BBR v1 with pacing, ported from sing-tun's Go stack as that ports Linux
+  `tcp_bbr.c`. `bbr3` runs as CUBIC with a warning. On Windows
   the interface's forwarding, router-discovery, DAD and DNS-registration options are not set. `tun.dns-mode` is not
   read: with `auto-route` the TUN becomes the system resolver on every desktop platform, macOS included, where mihomo
   leaves it off unless `dns-mode` asks; the macOS entry lives in the dynamic store and goes away with the process.
@@ -206,19 +264,108 @@ The rules of a phase are picked as it begins, so a rewrite earlier in the phase 
 the host a request goes to (a `Host` line naming another host is put back), `Content-Length` or `Transfer-Encoding`; a
 result that is not a head leaves the head as it was. A body rewrite whose first regex is literally `request-head` or
 `response-head` reads as a condition; write it another way, such as `request-hea[d]`.
+On a connection opened by an HTTP proxy CONNECT, USER-AGENT reads the CONNECT request's User-Agent until a
+request is read, as Surge does, so it decides such a connection without decryption.
+Requests the MITM engine reads are routed one by one when the rules may tell them apart: when a URL-REGEX or
+USER-AGENT rule ahead of the one that decided the connection was undecided, or when a rewrite sends a request to
+another server while the rules read requests. Each such request is routed with its URL, as rewrites, Map Local and
+the request script left it, and its User-Agent; it reuses only a connection that leaves through the same chain. A
+host the rules reject only until its requests are read is still decrypted, and a request a REJECT variant decides
+gets the variant's reply (`REJECT-TINYGIF` a GIF, `REJECT-DICT` `{}`, `REJECT-DROP` no answer). While the rules
+read requests, plain HTTP on port 80 is read for any host.
+A request goes through header rewrites, then a URL rewrite and Map Local, then `request-body-mock`, body rewrites and
+the request script, in Surge's order, each matching the URL and head the step before left; a response goes through
+header rewrites, body rewrites and the response script.
 A `map-local` line takes `request-head <re>` after its URL as well. `request-body-mock`, a list of Concord's own for
 Loon's `mock-request-body`, takes `map-local`'s parameters but `status-code`: the first line whose URL and condition
 match sends its data upstream in place of the request's body, a request that had none included, with `header=`
-set over the request's headers; the header and body rewrites and the script after it see the mocked body.
+set over the request's headers; the body rewrites and the script after it see the mocked body.
 An `http-request` or `http-response` script takes the same conditions as parameters, `request-head=<re>` and on
 an `http-response` script `response-head=<re>`. The first script whose URL and conditions match runs, so one whose
-conditions fail leaves the turn to the next.
+conditions fail leaves the turn to the next. A body read whole for a script or a body rewrite keeps the trailers that
+followed it, as gRPC's `grpc-status`; an `http-response` script sees them as `$response.trailers`, absent when there
+were none, and `$done({trailers})` replaces them. With `full-header-mode=true` a script's headers come as `{field, value}` entries, one
+per value, grouped by name in the order each name's values came, and `$done` takes `headers` in either form.
+A script reads a body up to `limits.max-body-size` unless its line sets `max-size`, which may reach up to
+`limits.body-buffer`, the memory all bodies share; `max-size=-1` takes all of it, where Surge sets no limit. A body
+over its script's limit passes on as it came, the script unrun. `$notification.post` goes out on `events.watch` as a
+`scriptNotification` as soon as it is posted, with the URL its fourth argument names as `url`, `open-url`, `openUrl`
+or a bare string; none is kept for an app that is not watching.
+A `hostname` entry may be one of Surge's tokens instead of a glob, `-` before it to exclude: `<ip-address>`,
+`<ipv4-address>` and `<ipv6-address>` stand for a server reached by its address with no name in its TLS hello, and
+`<simple-hostname>` for a name without a dot. A token takes no port. `hostname-disabled`, in the profile's `mitm` and
+in a module's `[MITM]`, takes out of the `hostname` list the modules and the profile make the entries written the same,
+exclusion and port included; an entry that only covers one stays.
 `client-source-address` takes Surge's comma-separated addresses and CIDRs, `-` before one left out, and decrypts
 only for the clients it names, all of them while it is empty. Under a TUN the device's own apps reach Concord from the
 TUN's address, so a list that names only other clients leaves them as they are, as Surge does on a Mac.
 `skip-server-cert-verify-hostname`, a list of Concord's own in `hostname`'s syntax, leaves the certificates of the
 servers it names unchecked while `skip-server-cert-verify` is off, so an app can grant a module that asks for it no
 more than its own hostnames.
+MITM lines split on spaces, and a double-quoted run stays one field. As modules written for Surge expect, a quoted
+value after `=` ends only at a quote followed by a space or the end of the line, so `data="{"code":0}"` keeps the
+JSON's own quotes, and a field that starts with a quote not closed that way is taken as written, so a body rewrite's
+`"key":\{.+\}` matches the key with its quotes.
+
+A host reads a module (a Surge `.sgmodule`, a Loon plugin, a Quantumult X snippet or a Stash override) with
+`mitm.readModule`, which answers with each line by its line number: what goes into the MITM lists, the rules and rule sets with their policies for the host to map, the
+DNS, hosts and route changes in mihomo's keys, the remote files it reads, and every line Concord does not take with the
+reason. A module's `force-http-engine-hosts` comes back as a list of its own, `force-http-hostname`, for the host to
+decide on. A rule's `extended-matching` is reported as `extendedMatching`. On a DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD or
+DOMAIN-WILDCARD rule, here and in a profile's own rules, it matches the name the flow was dialed by, the name sniffed
+from it, and the Host header of a request the MITM engine routes one by one, any of them; the SNI is known only with
+sniffing on, which Surge does always. On a URL-REGEX, RULE-SET or DOMAIN-SET rule it is not applied. A `map-local` line's `data-type=json`, which Loon writes and Surge's manual does not list, reads as text
+sent as `application/json`.
+A Loon plugin's `[Rewrite]` and `[Script]` lines read in both of Loon's syntaxes. In the `if … then` form the
+`[Argument]` values come in with their types: a test on arguments alone is decided as the module is read, a line
+whose test fails is left out as `disabled`, and a header test's `^` and `$` stand for the start and end of that
+header's value. A value known only per request, such as a header written into an action's text or a capture outside
+a URL rewrite, leaves its line out as `runtimeValue`; a condition the MITM lists cannot hold, such as `||` across
+the URL and the method, as `condition`. A batch of JSON edits becomes one jq filter and a batch of body replacements
+one rewrite; a batch of header edits is one rewrite per header. `reject_video` answers with an empty `video/mp4`
+body, `response.json.jq_file` names a jq file fetched as a script is, and a mock whose file is base64 is decoded when
+the rules are built. In Loon's old syntax a script's URL regex ignores case, as Loon's does, and
+`argument=[{a},{b}]` hands the script its arguments as a JSON object. A JSON key path that starts with `$.`, which
+authors write though Loon does not document it, starts at the body's root.
+A Quantumult X snippet reads with or without its `[rewrite_local]`, `[filter_local]`, `[task_local]` and `[mitm]`
+headers. Every rewrite type of its sample.conf is read; `request-header` and `response-header` rewrite the whole head
+and `echo-response` sends a file the host fetches, with the type and headers written before it. A filter's
+`force-cellular`, `multi-interface` and `via-interface` are dropped, as Concord does not pick interfaces. A task has
+no time limit in Quantumult X and gets Concord's longest, 60 s; one with `require-devices` is left out as
+`requirement`. `skip_src_ip` leaves those clients out of decryption; `skip_dst_ip`, which needs the address a host
+resolves to, is left out as `setting`. `[rewrite_remote]` and `[filter_remote]` name files the host fetches itself.
+A Stash override (`.stoverride`) reads its `http` lists, `cron` scripts, `rules`, `rule-providers`,
+`script-providers`, `dns` and `hosts`, with `${args.name}` filled in as Stash's override arguments are, a lone
+reference keeping the argument's type. An `http.mitm` host without a port covers 443 only, as Stash's does, and
+`host:*` every port; `force-http-engine` comes back as `force-http-hostname`. Its JSON edits keep Stash's reading:
+`replace` and `del` touch a value that is neither null nor false, and `add` writes one that is missing or null. A
+rule provider becomes a rule provider of the profile with its own `behavior` (`domain`, `ipcidr` or `classical`) and
+`format` (`yaml`, which Stash takes when none is given, `text` or `mrs`), read as mihomo reads them; an inline one's
+classical rules are read as a `[Ruleset]` section's and its CIDRs are checked. A `file` provider, which names a
+file on the device, a format the behavior does not take, such as `mrs` for `classical`, and a CIDR that does not
+read leave the provider out as `ruleType`; a script provider with only `payload` is left out as `noAttachment`. A
+module's `DOMAIN-SET` becomes a `domain` provider of format `domain-set`, so `.example.com` covers
+`example.com` too, as in Surge.
+
+A profile puts modules in force under `mitm.modules`: each has a `name` and either `text` or a `path` inside the
+MITM directory (`mitm/` under the home directory), with `arguments` and `attachments` as `mitm.readModule` takes
+them. `mitm.module-policy` maps a module's policy names to the profile's outbounds; a name it does not map is taken
+as an outbound of that name, and a rule whose policy names none is left out, not sent to `MATCH`'s. The modules'
+rules go ahead of the profile's in module order, their rule sets become rule providers, their DNS and hosts entries
+edit the profile's, and their MITM lines follow the profile's; their `%INSERT%` hostnames come before the rest. A
+module that cannot be read or repeats a name takes no effect and the profile still loads. Routes and the proxy bypass
+list are the host's to apply. The remote files a module reads are fetched through the core, in the background after
+an apply, and stored in `mitm/resources/` under names their content gives, with `mitm/module-resources.json`
+mapping each URL to its file; a line whose file is not stored yet takes effect once it is, and a failed fetch keeps
+the file an earlier one stored. `adopt-resources` hands over, by URL, files the host stored itself. A module with
+`enabled: false` is read but takes no effect and its files are not fetched; a host lists it so that they are kept.
+With MITM on and a `modules` list, which then names every module the host has, each apply removes the files Concord
+stored, fetched, adopted or written from a module's text, that no listed module reads any longer. Attached files are
+the host's and stay, and nothing is removed while a listed module cannot be read.
+`mitm.moduleStatus` answers whether each module is on, how it and each of its files stand, with why a fetch failed (`http` with its
+status, `dns`, `tls`, `timeout`, `connection` or `other`), and `mitm.fetchModule` fetches one module's files
+again, or every module's; each module's fetch is a `resourceUpdate` of kind `mitmModule`. Nothing fetches them
+again on a timer.
 
 Shadowsocks supports `gost-plugin` in WebSocket mode, including TLS and its default per-connection smux v1 stream.
 Gost relay supports TCP, destination-bound UDP, forward mode, TLS and per-connection smux v1.

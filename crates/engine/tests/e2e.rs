@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, CoreOptions, EventSink, ResourcePhase, ResourceUpdate};
-use concord_engine::{Engine, EngineConfig, ProxyView, RouteHit, SetupRequest, UpdateRequest};
+use concord_engine::{
+    Engine, EngineConfig, Failure, ProxyView, RouteHit, SetupRequest, UpdateRequest,
+};
 use concord_platform::{NativePlatform, Platform};
 use concord_test_support::{tcp_echo, udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,8 +24,30 @@ use tokio::time::timeout;
 #[path = "e2e/mitm.rs"]
 mod mitm;
 
+#[cfg(feature = "mitm")]
+#[path = "e2e/http_rules.rs"]
+mod http_rules;
+
+#[cfg(feature = "mitm")]
+#[path = "e2e/modules.rs"]
+mod modules;
+
+#[cfg(feature = "mitm")]
+#[path = "e2e/scripts.rs"]
+mod scripts;
+
+#[cfg(feature = "mitm")]
+#[path = "e2e/download_peak.rs"]
+mod download_peak;
+#[cfg(feature = "mitm")]
+#[path = "e2e/script_cost.rs"]
+mod script_cost;
+
 #[path = "e2e/rematch.rs"]
 mod rematch;
+
+#[path = "e2e/smart.rs"]
+mod smart;
 
 #[path = "e2e/find_process.rs"]
 mod find_process;
@@ -337,7 +361,7 @@ impl Rig {
         }
     }
 
-    async fn apply(&self, config: &str) -> Result<(), concord_engine::Failure> {
+    async fn apply(&self, config: &str) -> Result<(), Failure> {
         self.apply_with(config, BTreeMap::new()).await
     }
 
@@ -345,7 +369,7 @@ impl Rig {
         &self,
         config: &str,
         selected: BTreeMap<String, String>,
-    ) -> Result<(), concord_engine::Failure> {
+    ) -> Result<(), Failure> {
         self.setup(config, selected, CoreOptions::default()).await
     }
 
@@ -354,7 +378,7 @@ impl Rig {
         config: &str,
         selected: BTreeMap<String, String>,
         options: CoreOptions,
-    ) -> Result<(), concord_engine::Failure> {
+    ) -> Result<(), Failure> {
         let text = format!("mixed-port: {}\n{config}", self.mixed);
         std::fs::write(self.home.path().join("config.yaml"), text).unwrap();
         self.engine
@@ -499,8 +523,7 @@ async fn rules_pick_a_group_and_a_selection_moves_it() {
     assert_eq!(lock(&seen).len(), 1);
     assert_eq!(lock(&seen)[0], echo.to_string());
 
-    let outcome = rig.engine.select("G", "DIRECT").await;
-    assert!(outcome.changed);
+    assert!(rig.engine.select("G", "DIRECT").await.unwrap().changed);
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
     assert_eq!(
@@ -541,12 +564,10 @@ async fn a_rejected_config_falls_back_to_direct_and_says_so() {
         .apply("rules:\n  - NOT-A-RULE,x,DIRECT\n")
         .await
         .unwrap_err();
-    assert_eq!(failure.code, "config_rejected");
-    assert!(
-        failure.message.contains("NOT-A-RULE"),
-        "{}",
-        failure.message
-    );
+    let Failure::ConfigRejected(message) = failure else {
+        panic!("{failure:?}");
+    };
+    assert!(message.contains("NOT-A-RULE"), "{message}");
     rig.engine.start_listeners().await;
     assert!(
         socks_connect(rig.mixed, echo).await.is_err(),
@@ -613,13 +634,11 @@ async fn a_geo_file_that_cannot_be_fetched_rejects_the_config() {
         "geox-url:\n  mmdb: http://{server}/Country.mmdb\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n"
     );
     let failure = rig.apply(&config).await.unwrap_err();
-    assert_eq!(failure.code, "config_rejected");
-    assert!(
-        failure.message.contains("can't download MMDB"),
-        "{}",
-        failure.message
-    );
-    assert!(failure.message.contains("404"), "{}", failure.message);
+    let Failure::ConfigRejected(message) = failure else {
+        panic!("{failure:?}");
+    };
+    assert!(message.contains("can't download MMDB"), "{message}");
+    assert!(message.contains("404"), "{message}");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     rig.engine.shutdown().await;
 }
@@ -680,7 +699,10 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
     assert_eq!(hits.load(Ordering::SeqCst), before + 2);
 
     let missing = rig.engine.providers().update("nope").await.unwrap_err();
-    assert_eq!(missing.code, "provider_not_found");
+    assert!(
+        matches!(missing, Failure::ProviderNotFound { .. }),
+        "{missing:?}"
+    );
     rig.engine.shutdown().await;
 }
 
@@ -853,12 +875,10 @@ async fn a_provider_path_through_a_symlink_names_the_provider_and_the_path() {
     let config = "rule-providers:\n  local:\n    type: file\n    behavior: domain\n    path: linked/r.txt\n\
                   rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n";
     let failure = rig.apply(config).await.unwrap_err();
+    let message = failure.to_string();
     assert!(
-        failure
-            .message
-            .contains("rule provider local: path crosses a symlink: linked/r.txt"),
-        "{}",
-        failure.message
+        message.contains("rule provider local: path crosses a symlink: linked/r.txt"),
+        "{message}"
     );
     rig.engine.shutdown().await;
 }
@@ -946,6 +966,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
          rules:\n  - MATCH,DIRECT\n"
     );
     rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
 
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     socket
@@ -1188,7 +1209,10 @@ async fn the_lan_keys_bind_and_filter_the_listeners() {
         ..UpdateRequest::default()
     };
     let failure = rig.engine.update(request).await.unwrap_err();
-    assert_eq!(failure.code, "invalid_arguments");
+    assert!(
+        matches!(failure, Failure::InvalidArguments(_)),
+        "{failure:?}"
+    );
     let general = rig.engine.general().await.unwrap();
     assert_eq!(general.lan_allowed_ips, ["127.0.0.0/8"]);
     assert_eq!(general.bind_address, "192.0.2.1");
@@ -1203,7 +1227,7 @@ async fn an_update_before_any_config_is_refused() {
         .update(UpdateRequest::default())
         .await
         .unwrap_err();
-    assert_eq!(failure.message, "config is not applied");
+    assert_eq!(failure.to_string(), "config is not applied");
     rig.engine.shutdown().await;
 }
 
@@ -1277,21 +1301,15 @@ async fn a_probe_reports_where_it_left_and_the_route_can_be_rechecked() {
         .engine
         .probe_outbound_ip("G".to_string(), vec![url], 5000)
         .await;
-    assert_eq!(answer["body"], "203.0.113.7", "{answer}");
-    assert_eq!(answer["chains"], serde_json::json!(["up", "G"]), "{answer}");
-    let hits = answer["hits"].as_array().unwrap();
-    assert_eq!(hits.len(), 1, "{answer}");
-    let hit = RouteHit {
-        host: hits[0]["host"].as_str().unwrap().to_string(),
-        proxy: hits[0]["proxy"].as_str().unwrap_or("").to_string(),
-        exit: hits[0]["exit"].as_str().unwrap().to_string(),
-    };
+    assert_eq!(answer.body, "203.0.113.7", "{answer:?}");
+    assert_eq!(answer.chains, ["up", "G"], "{answer:?}");
+    let [hit] = <[RouteHit; 1]>::try_from(answer.hits).unwrap();
     assert!(hit.exit.starts_with("\"up\" Socks5 "), "{}", hit.exit);
 
     let (_, held) = rig.engine.check_routes(vec![vec![hit.clone()]]).await;
     assert_eq!(held, [true]);
 
-    rig.engine.select("G", "DIRECT").await;
+    rig.engine.select("G", "DIRECT").await.unwrap();
     let (_, held) = rig.engine.check_routes(vec![vec![hit]]).await;
     assert_eq!(held, [false], "the selection moved the exit");
     rig.engine.shutdown().await;
@@ -1493,6 +1511,7 @@ async fn stored_fake_ips_outlive_a_restart() {
     );
     let rig = Rig::new();
     rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
     let kept = fake_ip_of(port, "kept.test").await;
     rig.engine.shutdown().await;
     let Rig { engine, home, .. } = rig;
@@ -1500,6 +1519,7 @@ async fn stored_fake_ips_outlive_a_restart() {
 
     let rig = Rig::at(home);
     rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
     assert_ne!(fake_ip_of(port, "new.test").await, kept);
     assert_eq!(fake_ip_of(port, "kept.test").await, kept);
     rig.engine.shutdown().await;
@@ -1612,14 +1632,14 @@ async fn many_flows_leave_nothing_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capabilities_report_ss_plugins_and_congestion_controllers() {
     let rig = Rig::new();
-    let value = serde_json::to_value(rig.engine.capabilities()).unwrap();
+    let capabilities = rig.engine.capabilities();
     assert_eq!(
-        value["ss-plugins"],
-        serde_json::json!(["obfs", "v2ray-plugin", "shadow-tls", "jls", "gost-plugin"])
+        capabilities.ss_plugins,
+        ["obfs", "v2ray-plugin", "shadow-tls", "jls", "gost-plugin"]
     );
     assert_eq!(
-        value["congestion-controllers"],
-        serde_json::json!(["cubic", "reno"])
+        capabilities.congestion_controllers,
+        ["cubic", "reno", "bbr"]
     );
     rig.engine.shutdown().await;
 }
@@ -1694,12 +1714,8 @@ async fn mitm_off_leaves_flows_alone_and_capabilities_say_whether_it_is_built() 
         rig.engine.capabilities().features.mitm,
         cfg!(feature = "mitm")
     );
-    let certificate = rig.engine.mitm().certificate();
-    if cfg!(feature = "mitm") {
-        assert!(certificate.unwrap().is_none());
-    } else {
-        assert!(certificate.is_err());
-    }
+    #[cfg(feature = "mitm")]
+    assert!(rig.engine.mitm().certificate().unwrap().is_none());
     rig.engine.shutdown().await;
 }
 

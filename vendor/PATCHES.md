@@ -28,15 +28,17 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | Crate | Change | Upstream | Route |
 |---|---|---|---|
 | blake3 | Byte-string key-derivation contexts | None | Propose the byte-slice counterpart of `hash_derive_key_context` to BLAKE3-team/BLAKE3 |
-| boring | Read-only `SslRef` record-layer accessors and typed ECH rejection detection | None | None planned: the change stays in the vendored copy |
+| boring | Read-only `SslRef` record-layer accessors | None | None planned: the change stays in the vendored copy |
 | h3 | Bound frame and DATA read-ahead | hyperium/h3#344, `c916ed5a` (frame headers); #328 and #386 are related | Backport #344; propose the DATA-body extension to hyperium/h3 |
 | h3 | Opt-in draft-00 datagram SETTINGS for WARP | None | Propose the default-off client builder switch to hyperium/h3 |
+| h3 | Allow warnings in the manifest | None | None planned: it gives the path dependency a crates.io dependency's lint cap |
 | h2 | Ignore DATA and HEADERS on forgotten client streams | None as of 0.4.20 | Issue and PR to hyperium/h2 with the delayed-DATA-after-reset transport test |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
 | quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` back to upstream's 10) | n0-computer/noq#636 (noq) | The segment cap is upstream's again; propose only the datagram limit to quinn-rs/quinn |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
 | quinn | Lease receive scratch for a socket poll instead of an endpoint lifetime | None | Propose to quinn-rs/quinn with the endpoint sharing regression and receive-buffer lease contracts |
-| quinn-proto | `send_quantum`, `on_packet_lost`, `min_pacing_delay` and explicit-rate pacing | quinn-rs/quinn#2481; merged as noq#611 | Follow #2481. `min_pacing_delay` is Concord's own addition and needs its own proposal; the pacer changes cannot move into `proxy/src/quic/congestion.rs` while the controller API lacks these hooks |
+| quinn | Hold one UDP_GRO socket for the process so per-connection sockets do not flip the kernel's encapsulation static keys | None | Propose to quinn-rs/quinn, or to quinn-udp where `UdpSocketState::new` sets UDP_GRO |
+| quinn-proto | `send_quantum`, `on_packet_lost`, `min_pacing_delay` and explicit-rate pacing | quinn-rs/quinn#2481; merged as noq#611 | Follow #2481. `min_pacing_delay` is Concord's own addition and needs its own proposal; the pacer changes cannot move into `quic/src/congestion.rs` while the controller API lacks these hooks |
 | quinn-proto | Requeue unacknowledged STREAM data on a PTO; withdraw acknowledged copies | None; quinn `main` `765abecf` requeues only control frames | PR with the recovery contracts of `crates/proxy/tests/quinn_pto.rs` |
 | quinn-proto | A DATAGRAM-only packet does not bundle a pending ACK | None | PR citing quic-go's default path and the `quinn_pto.rs` ACK contracts |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
@@ -60,9 +62,6 @@ The package archive checksum is `7227623e47342428b893b9401d85cae09c4656aecaae524
   connection, when a finished BoringSSL handshake hands its keys and sequence numbers to the directional record layer
   (`crates/tls/src/boring_backend.rs` `record_state`). The release wraps none of them on `SslRef` (`get_shutdown` is
   on `SslStream` and takes `&mut self`), so tls otherwise needs `boring-sys` and `unsafe`. No upstream PR is planned.
-- `src/ssl/error.rs`: expose `is_ech_rejected` on the handshake error source. The TLS backend checks the SSL
-  library and reason codes before reading the retry list, which BoringSSL permits only after an authenticated ECH
-  rejection.
 
 ## h2 0.4.20
 
@@ -127,6 +126,18 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   quic-go stamps every packet as it reads it (sing-box quic-go `v0.61.0-sing-box-mod.12` `sys_conn.go:154`,
   `:194`, `sys_conn_oob.go:406`); a batch here comes from one `recvmmsg` or `WSARecvMsg` call, so stamping per
   batch is the same up to the call's own duration. Contract: `crates/proxy/tests/quinn_recv_time.rs`.
+- `src/runtime/tokio.rs`: on Linux and Android, the first `wrap_udp_socket` opens one loopback UDP socket, connected
+  to itself so nothing else reaches it, runs `UdpSocketState::new` on it and keeps it for the process. quinn-udp turns
+  on UDP_GRO for every socket, and the kernel counts each such socket in the UDP encapsulation static keys
+  (`udp_tunnel_encap_enable`; `udpv6_destroy_sock` releases them); a count moving between zero and one patches kernel
+  text (`jump_label_update`) and synchronises every CPU. A client that opens a socket per QUIC connection, as XHTTP
+  over HTTP/3 and the QUIC proxies do, paid that on open and close of every connection when no other GRO socket was
+  open: 11.4% of the core's CPU samples in stream-one CRR on Linux arm64 (`clqrb_crr_profile_1`), with the IPIs
+  landing on the peer's and origin's CPUs too. quic-go never sets UDP_GRO (metacubex quic-go
+  `v0.61.1-0.20260727080200-2548683b76f4` `sys_conn_oob.go:80-143`), so its clients never touch the keys. While one
+  GRO socket is open the count stays above zero and the per-connection change is an atomic increment. The keys gate
+  a per-packet encapsulation check that any open QUIC socket already enables. Contract:
+  `crates/proxy/tests/quinn_gro_key.rs`.
 - `Cargo.toml`, `benches/`, `examples/`, `tests/`: the `[[example]]`, `[[test]]` and `[[bench]]` targets are removed
   with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
@@ -240,7 +251,7 @@ Upgrade `quinn`, `quinn-proto` and `quinn-udp` together; replay these changes an
 
 - `Cargo.lock`: registry lockfile omitted; the workspace uses its root lockfile.
 
-- `src/async_device/unix/mod.rs`: `AsyncDevice::into_sync` returns the existing owned device after reactor deregistration, preserving its FD, queued packets and VNET/offload state. TUN queue owners use it with `AsyncDevice::new` to register on their runtime; raw-fd adoption rejects VNET descriptors.
+- `src/async_device/unix/mod.rs`: `AsyncDevice::into_sync` returns the existing owned device after reactor deregistration, preserving its FD, queued packets and VNET/offload state. TUN queue owners use it with `AsyncDevice::new` to register on their runtime; raw-fd adoption rejects VNET descriptors. It is compiled only on Linux and Android, where `crates/tun` has queue owners; macOS exports its own `AsyncDevice` wrapper instead.
 
 
 ## h3 0.0.8
@@ -272,3 +283,7 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
   setting as a receive-side alias.
 - `src/shared_state.rs`, `src/client/connection.rs`: a read-only poll for received peer datagram SETTINGS lets
   CONNECT-IP wait for and validate peer support without enabling h3's internal API feature.
+- `Cargo.toml`: `[lints.rust] warnings = "allow"`. A path dependency is built without the `--cap-lints` a
+  crates.io dependency gets, so 0.0.8's own warnings under the current toolchain (unused imports and variables
+  without the `tracing` feature, elided lifetimes) reached every workspace build and the editor. This also hides
+  warnings in the patches above: after changing one, run `cargo clippy` in `vendor/h3` with the line removed.

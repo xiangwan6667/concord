@@ -1,23 +1,27 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use concord_common::BoxStream;
-use concord_common::intercept::{ConnMark, HeldConn, InterceptFlow, UpstreamRequest};
+use concord_common::HttpFacts;
+use concord_common::intercept::{
+    ConnMark, ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
+};
 use concord_common::sync::lock;
+use concord_common::{BoxStream, ConnStep, Tasks};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper::server::conn::{http1 as server1, http2 as server2};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::task::JoinSet;
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::body::Body;
 use crate::capture::Cap;
@@ -39,6 +43,15 @@ pub(crate) struct PoolKey {
     pub https: bool,
     pub host: String,
     pub port: u16,
+    /// The chain a request routed on its own leaves through; none when the session's
+    /// route holds for it.
+    pub route: Option<Arc<[Arc<str>]>>,
+}
+
+/// A request's own route, still to be dialed, and what it was decided on.
+pub(crate) struct Routed {
+    pub route: Option<Route>,
+    pub http: Arc<HttpFacts>,
 }
 
 pub(crate) enum Sender {
@@ -48,7 +61,24 @@ pub(crate) enum Sender {
 
 pub(crate) struct UpConn {
     pub sender: Sender,
-    pub id: Option<Arc<str>>,
+    pub conn: Option<Arc<ConnTag>>,
+    pub hop: Arc<Hop>,
+}
+
+/// The route a connection was dialed by.
+#[derive(Debug)]
+pub(crate) struct Hop {
+    pub chain: Arc<[Arc<str>]>,
+    pub rule: Option<RuleLabel>,
+}
+
+impl Hop {
+    fn of(route: &Route) -> Arc<Hop> {
+        Arc::new(Hop {
+            chain: route.chain.clone(),
+            rule: route.rule.clone(),
+        })
+    }
 }
 
 impl UpConn {
@@ -67,7 +97,8 @@ impl UpConn {
         match &self.sender {
             Sender::H2(sender) => Some(UpConn {
                 sender: Sender::H2(sender.clone()),
-                id: self.id.clone(),
+                conn: self.conn.clone(),
+                hop: self.hop.clone(),
             }),
             Sender::H1(_) => None,
         }
@@ -78,7 +109,8 @@ struct Ready {
     tls: tokio_rustls::client::TlsStream<BoxStream>,
     host: String,
     port: u16,
-    id: Option<Arc<str>>,
+    conn: Option<Arc<ConnTag>>,
+    hop: Arc<Hop>,
 }
 
 #[derive(Default)]
@@ -109,13 +141,24 @@ pub(crate) struct Session {
     key_locks: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     ready: Mutex<Option<Ready>>,
     held: Mutex<Option<Arc<dyn HeldConn>>>,
-    drivers: Mutex<JoinSet<()>>,
-    relays: Mutex<JoinSet<()>>,
+    /// The upstream connection `connect` opened, which names a request not yet sent.
+    opened: Mutex<Option<Arc<ConnTag>>>,
+    /// The rules may route this session's requests apart, by their URL or User-Agent.
+    per_request: AtomicBool,
+    /// The h2 streams, upstream drivers and upgrades of this client connection. They end when
+    /// it is served, when the session drops, or when the engine stops.
+    tasks: Tasks,
+    ended: CancellationToken,
+    relays: Mutex<Vec<JoinHandle<()>>>,
+    _dropped: DropGuard,
     activity: Arc<Activity>,
 }
 
 impl Session {
     pub fn new(core: Arc<Core>, scheme: Scheme, host: String, flow: InterceptFlow) -> Arc<Session> {
+        let ended = core.tasks.child_token();
+        let tasks = core.tasks.with_stop(ended.clone());
+        let per_request = scheme == Scheme::Http && core.shared.dialer.reads_http(&flow);
         Arc::new(Session {
             core,
             scheme,
@@ -125,8 +168,12 @@ impl Session {
             key_locks: Mutex::default(),
             ready: Mutex::new(None),
             held: Mutex::new(None),
-            drivers: Mutex::default(),
+            opened: Mutex::new(None),
+            per_request: AtomicBool::new(per_request),
+            tasks,
+            ended: ended.clone(),
             relays: Mutex::default(),
+            _dropped: ended.drop_guard(),
             activity: Arc::default(),
         })
     }
@@ -141,7 +188,7 @@ impl Session {
     }
 
     pub fn spawn_relay(&self, relay: impl Future<Output = ()> + Send + 'static) {
-        lock(&self.relays).spawn(relay);
+        lock(&self.relays).push(self.tasks.spawn(relay));
     }
 
     /// The client connection's flow for the server it came for, so that it is
@@ -157,24 +204,36 @@ impl Session {
     /// Opens the connection the first request goes out on before the client's
     /// handshake is answered: a server the rules reject, or one that cannot be
     /// reached or verified, leaves the client to the tunnel as if its host were
-    /// not listed.
+    /// not listed. A server rejected only until its requests are read is not dialed,
+    /// and its requests are routed one by one.
     pub async fn connect(&self) -> io::Result<()> {
         let attempt = async {
-            let upstream = self
-                .core
-                .shared
-                .dialer
-                .dial(UpstreamRequest {
-                    flow: self.flow.clone(),
-                    hold: true,
-                })
+            let dialer = &self.core.shared.dialer;
+            let request = UpstreamRequest {
+                flow: self.flow.clone(),
+                hold: true,
+                http: None,
+            };
+            let route = dialer
+                .route(&request)
                 .await
                 .map_err(|failure| failure.error)?;
-            let id = upstream
-                .id
+            self.per_request
+                .store(route.http_pending, Ordering::Relaxed);
+            if route.reject.is_some() && route.http_pending {
+                return Ok(());
+            }
+            let hop = Hop::of(&route);
+            let upstream = dialer
+                .dial_routed(request, route)
+                .await
+                .map_err(|failure| failure.error)?;
+            let conn = upstream
+                .conn
                 .clone()
-                .or_else(|| upstream.held.as_ref().map(|held| Arc::from(held.id())));
+                .or_else(|| upstream.held.as_ref().map(|held| held.conn().clone()));
             *lock(&self.held) = upstream.held;
+            lock(&self.opened).clone_from(&conn);
             let tls = self
                 .tls_connect(
                     upstream.stream,
@@ -183,11 +242,15 @@ impl Session {
                     &[ALPN_H2, ALPN_HTTP1],
                 )
                 .await?;
+            if let Some(held) = lock(&self.held).as_ref() {
+                held.mark(ConnStep::TargetTls);
+            }
             *lock(&self.ready) = Some(Ready {
                 tls,
                 host: self.host.clone(),
                 port: self.flow.port,
-                id,
+                conn,
+                hop,
             });
             Ok(())
         };
@@ -198,6 +261,17 @@ impl Session {
             self.release();
         }
         result
+    }
+
+    /// The connection `connect` opened, when a request to `host` and `port` would go out on it.
+    pub(crate) fn opened_for(&self, host: &str, port: u16) -> Option<u64> {
+        if self.per_request.load(Ordering::Relaxed)
+            || port != self.flow.port
+            || !host.eq_ignore_ascii_case(&self.host)
+        {
+            return None;
+        }
+        lock(&self.opened).as_ref().map(|conn| conn.seq)
     }
 
     /// Lists the connection `connect` opened as one requests are decrypted on.
@@ -238,30 +312,54 @@ impl Session {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
     }
 
-    /// Dials the server a request goes to, listing a failed dial under the
-    /// exchange as a connection of its own.
+    /// Whether a request to `host` and `port` is routed on its own: the session's route
+    /// could leave it elsewhere, or it goes to a server a rewrite chose.
+    pub fn routes_apart(&self, host: &str, port: u16) -> bool {
+        self.per_request.load(Ordering::Relaxed)
+            || (port != self.flow.port || !host.eq_ignore_ascii_case(&self.host))
+                && self.core.shared.dialer.reads_http(&self.flow)
+    }
+
+    /// Dials the server a request goes to, by the route decided for it when it has one,
+    /// listing a failed dial under the exchange as a connection of its own.
     async fn dial(
         &self,
         host: &str,
         port: u16,
         cap: &Cap,
-    ) -> io::Result<(BoxStream, Option<Arc<str>>)> {
+        routed: Option<&mut Routed>,
+    ) -> io::Result<(BoxStream, Option<Arc<ConnTag>>, Arc<Hop>)> {
         let flow = self.upstream_flow(host, port);
         let dialer = &self.core.shared.dialer;
-        match dialer
-            .dial(UpstreamRequest {
-                flow: flow.clone(),
-                hold: false,
-            })
-            .await
-        {
-            Ok(upstream) => Ok((upstream.stream, upstream.id)),
+        let request = UpstreamRequest {
+            flow: flow.clone(),
+            hold: false,
+            http: routed.as_ref().map(|routed| routed.http.clone()),
+        };
+        let route = match routed.and_then(|routed| routed.route.take()) {
+            Some(route) => Ok(route),
+            None => dialer.route(&request).await,
+        };
+        let dialed = match route {
+            Ok(route) => {
+                let hop = Hop::of(&route);
+                dialer
+                    .dial_routed(request, route)
+                    .await
+                    .map(|upstream| (upstream, hop))
+            }
+            Err(failure) => Err(failure),
+        };
+        match dialed {
+            Ok((upstream, hop)) => Ok((upstream.stream, upstream.conn, hop)),
             Err(failure) => {
-                if !failure.chain.is_empty()
-                    && let Some(id) =
+                if !failure.chain.is_empty() {
+                    cap.routed(&failure.chain, failure.rule.as_ref());
+                    if let Some(id) =
                         dialer.record_closed(&flow, &failure.chain, failure.rule.as_ref())
-                {
-                    cap.attach(&id);
+                    {
+                        cap.attach(Some(&id));
+                    }
                 }
                 Err(failure.error)
             }
@@ -282,6 +380,10 @@ impl Session {
         let fits = key.https
             && key.port == ready.port
             && key.host.eq_ignore_ascii_case(&ready.host)
+            && key
+                .route
+                .as_ref()
+                .is_none_or(|chain| *chain == ready.hop.chain)
             && !(http1 && negotiated_h2);
         if fits { slot.take() } else { None }
     }
@@ -293,20 +395,22 @@ impl Session {
         key: &PoolKey,
         http1: bool,
         cap: &Cap,
+        routed: Option<&mut Routed>,
     ) -> io::Result<(UpConn, bool)> {
         let guard = self.key_lock(key);
         let _serialized = guard.lock().await;
         if let Some(found) = self.pooled(key, http1) {
-            cap.attach(found.id.as_deref().unwrap_or_default());
+            cap.attach(found.conn.as_ref());
+            cap.routed(&found.hop.chain, found.hop.rule.as_ref());
             return Ok((found, true));
         }
         if let Some(ready) = self.take_ready(key, http1) {
             let h2 = ready.tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
-            let conn = self.start(ready.tls, h2, ready.id).await?;
+            let conn = self.start(ready.tls, h2, ready.conn, ready.hop).await?;
             return Ok(self.register(key, conn, cap));
         }
-        let (stream, id) = self.dial(&key.host, key.port, cap).await?;
-        cap.attach(id.as_deref().unwrap_or_default());
+        let (stream, upstream, hop) = self.dial(&key.host, key.port, cap, routed).await?;
+        cap.attach(upstream.as_ref());
         let conn = if key.https {
             let protocols: &[&str] = if http1 {
                 &[ALPN_HTTP1]
@@ -317,15 +421,16 @@ impl Session {
                 .tls_connect(stream, &key.host, key.port, protocols)
                 .await?;
             let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
-            self.start(tls, h2, id).await?
+            self.start(tls, h2, upstream, hop).await?
         } else {
-            self.start(stream, false, id).await?
+            self.start(stream, false, upstream, hop).await?
         };
         Ok(self.register(key, conn, cap))
     }
 
     fn register(&self, key: &PoolKey, conn: UpConn, cap: &Cap) -> (UpConn, bool) {
-        cap.attach(conn.id.as_deref().unwrap_or_default());
+        cap.attach(conn.conn.as_ref());
+        cap.routed(&conn.hop.chain, conn.hop.rule.as_ref());
         if let Some(shared) = conn.duplicate() {
             lock(&self.pool)
                 .entry(key.clone())
@@ -367,16 +472,22 @@ impl Session {
         }
     }
 
-    async fn start<S>(&self, io: S, h2: bool, id: Option<Arc<str>>) -> io::Result<UpConn>
+    async fn start<S>(
+        &self,
+        io: S,
+        h2: bool,
+        conn: Option<Arc<ConnTag>>,
+        hop: Arc<Hop>,
+    ) -> io::Result<UpConn>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let sender = if h2 {
-            let (sender, conn) = client2::Builder::new(TokioExecutor::new())
+            let (sender, conn) = client2::Builder::new(self.tasks.clone())
                 .handshake(TokioIo::new(io))
                 .await
                 .map_err(io::Error::other)?;
-            lock(&self.drivers).spawn(async move {
+            self.tasks.spawn(async move {
                 let _ = conn.await;
             });
             Sender::H2(sender)
@@ -386,15 +497,16 @@ impl Session {
                 .handshake(TokioIo::new(io))
                 .await
                 .map_err(io::Error::other)?;
-            lock(&self.drivers).spawn(async move {
+            self.tasks.spawn(async move {
                 let _ = conn.with_upgrades().await;
             });
             Sender::H1(sender)
         };
-        Ok(UpConn { sender, id })
+        Ok(UpConn { sender, conn, hop })
     }
 
-    /// Serves the client connection until it closes, its CA is retired or it sits idle.
+    /// Serves the client connection until it closes, its CA is retired, it sits idle or its
+    /// engine is replaced.
     pub async fn serve<S>(self: &Arc<Self>, io: S, h2: bool, retired: Option<CancellationToken>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -411,16 +523,19 @@ impl Session {
                 None => std::future::pending().await,
             }
         };
-        if h2 {
-            let conn = server2::Builder::new(TokioExecutor::new())
-                .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(io), service);
-            tokio::pin!(conn);
+        let ends = async {
             tokio::select! {
-                result = &mut conn => log_end(result),
                 () = idle => {}
                 () = gone => {}
             }
+        };
+        let replaced = &self.core.replaced;
+        if h2 {
+            let conn = server2::Builder::new(self.tasks.clone())
+                .timer(TokioTimer::new())
+                .serve_connection(TokioIo::new(io), service);
+            tokio::pin!(conn);
+            drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
         } else {
             let conn = server1::Builder::new()
                 .timer(TokioTimer::new())
@@ -429,19 +544,19 @@ impl Session {
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
             tokio::pin!(conn);
-            tokio::select! {
-                result = &mut conn => log_end(result),
-                () = idle => {}
-                () = gone => {}
-            }
+            drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
         }
         self.finish(retired.as_ref()).await;
     }
 
-    /// A hijacked connection, a WebSocket, is still being relayed.
+    /// A hijacked connection, a WebSocket, is still being relayed; a retired CA cuts it short.
     async fn finish(&self, retired: Option<&CancellationToken>) {
-        let mut relays = std::mem::take(&mut *lock(&self.relays));
-        let wait = async { while relays.join_next().await.is_some() {} };
+        let relays = std::mem::take(&mut *lock(&self.relays));
+        let wait = async {
+            for relay in relays {
+                let _ = relay.await;
+            }
+        };
         match retired {
             Some(token) => {
                 tokio::select! {
@@ -451,9 +566,31 @@ impl Session {
             }
             None => wait.await,
         }
-        lock(&self.drivers).abort_all();
+        self.ended.cancel();
         lock(&self.pool).clear();
         self.release();
+    }
+}
+
+/// Serves a client connection until it closes or `ends`. Once its engine is replaced, the
+/// requests under way finish (an h2 client is sent GOAWAY) and the connection closes.
+async fn drive<C>(
+    mut conn: Pin<&mut C>,
+    shutdown: impl FnOnce(Pin<&mut C>),
+    ends: impl Future<Output = ()>,
+    replaced: &CancellationToken,
+) where
+    C: Future<Output = Result<(), hyper::Error>>,
+{
+    tokio::pin!(ends);
+    tokio::select! {
+        result = conn.as_mut() => return log_end(result),
+        () = &mut ends => return,
+        () = replaced.cancelled() => shutdown(conn.as_mut()),
+    }
+    tokio::select! {
+        result = conn => log_end(result),
+        () = ends => {}
     }
 }
 
@@ -486,10 +623,18 @@ impl ScriptDial for SessionDial {
             .core
             .shared
             .dialer
-            .dial(UpstreamRequest { flow, hold: false })
+            .dial(UpstreamRequest {
+                flow,
+                hold: false,
+                http: None,
+            })
             .await
             .map(|upstream| upstream.stream)
             .map_err(|failure| failure.error)
+    }
+
+    fn tasks(&self) -> Tasks {
+        self.session.tasks.clone()
     }
 }
 

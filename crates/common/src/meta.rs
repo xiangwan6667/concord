@@ -50,6 +50,10 @@ pub struct InboundInfo {
     pub name: Arc<str>,
     pub addr: Option<SocketAddr>,
     pub user: Option<Arc<str>>,
+    /// The host's own request, as its credential on a proxy listener proved.
+    pub host: bool,
+    /// The User-Agent of the HTTP proxy CONNECT request that opened the flow.
+    pub user_agent: Option<Arc<str>>,
 }
 
 impl InboundInfo {
@@ -59,6 +63,8 @@ impl InboundInfo {
             name: Arc::from(""),
             addr: None,
             user: None,
+            host: false,
+            user_agent: None,
         }
     }
 }
@@ -130,16 +136,32 @@ pub struct FlowKey {
     pub dst: SocketAddr,
 }
 
+/// The HTTP request a flow carries, once the MITM engine reads it in the clear. Without
+/// it, URL-REGEX and USER-AGENT rules are undecided.
+#[derive(Clone, Debug)]
+pub struct HttpFacts {
+    pub url: Box<str>,
+    /// The URL's host, lowercased: what the request's Host header or `:authority` names.
+    pub host: Box<str>,
+    /// Absent when the request has no User-Agent header.
+    pub user_agent: Option<Box<str>>,
+}
+
 /// Filled in as routing progresses, each item computed at most once.
 #[derive(Clone, Debug, Default)]
 pub struct RouteState {
     pub host: Option<Host>,
+    /// The name the flow was dialed by, when `host` is the one sniffed from it instead.
+    pub dialed: Option<Host>,
     pub ip: Option<IpAddr>,
     pub ip_resolved: bool,
     pub process: Option<Arc<ProcessInfo>>,
     pub process_looked_up: bool,
     pub special_rules: Option<Arc<str>>,
     pub rematch_name: Option<Arc<str>>,
+    pub http: Option<Arc<HttpFacts>>,
+    /// The verdicts of the rule scripts asked so far, by the program's index of each script.
+    pub scripts: Vec<(u32, bool)>,
 }
 
 impl RouteState {

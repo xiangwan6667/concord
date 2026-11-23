@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use concord_common::intercept::{InterceptFlow, UpstreamRequest};
 use concord_common::sync::lock;
-use concord_common::{Address, BoxStream, FlowMeta, InboundInfo, InboundKind, Network};
+use concord_common::{Address, BoxStream, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -61,11 +61,13 @@ pub(crate) fn task_flow(host: &str, port: u16) -> InterceptFlow {
         sniffed: false,
         dst_ip,
         port,
+        timing: ConnTiming::start(),
+        dns_queries: Vec::new(),
     }
 }
 
-struct TaskDial {
-    core: Arc<Core>,
+pub(crate) struct TaskDial {
+    pub(crate) core: Arc<Core>,
 }
 
 #[async_trait]
@@ -77,10 +79,15 @@ impl ScriptDial for TaskDial {
             .dial(UpstreamRequest {
                 flow: task_flow(host, port),
                 hold: false,
+                http: None,
             })
             .await
             .map(|upstream| upstream.stream)
             .map_err(|failure| failure.error)
+    }
+
+    fn tasks(&self) -> concord_common::Tasks {
+        self.core.tasks.clone()
     }
 }
 
@@ -111,7 +118,7 @@ impl MitmEngine {
             .collect();
         if !crons.is_empty() {
             let (core, engine) = (self.core.clone(), self.tasks_handle());
-            self.core.handle.spawn(schedule(core, engine, crons, stop));
+            self.core.tasks.spawn(schedule(core, engine, crons, stop));
         }
     }
 
@@ -134,7 +141,7 @@ impl MitmEngine {
             if script.kind == ScriptKind::Event && script.event == event {
                 let invocation = event_invocation(&self.core, event);
                 let (core, tasks) = (self.core.clone(), self.tasks_handle());
-                self.core.handle.spawn(async move {
+                self.core.tasks.spawn(async move {
                     let _ = run_task(&core, &tasks, index, invocation).await;
                 });
             }
@@ -247,7 +254,7 @@ async fn schedule(core: Arc<Core>, tasks: Arc<Tasks>, crons: Vec<usize>, stop: C
                     .get(index)
                     .map(|s| s.cronexp.clone())
                     .unwrap_or_default();
-                tokio::spawn(async move {
+                core.tasks.clone().spawn(async move {
                     let mut invocation =
                         ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
                     invocation.cronexp = cronexp;

@@ -9,15 +9,16 @@ description = "Repository checks and the benchmark driver for Concord"
 repository.workspace = true
 
 [dependencies]
+idna = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 concord-proto = { workspace = true }
 concord-config = { workspace = true }
 
 [dev-dependencies]
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 quote = { workspace = true }
-sha2 = { workspace = true }
 syn = { workspace = true, features = ["full", "parsing", "printing", "visit"] }
 tempfile = { workspace = true }
 

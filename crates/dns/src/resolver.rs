@@ -6,8 +6,10 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use concord_common::query_trail;
 use concord_common::sync::lock;
-use concord_common::{CoreError, EventSink, Initiator, LookupIps};
+use concord_common::{CoreError, EventSink, Initiator, LookupIps, Tasks};
+use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::op::{Message, ResponseCode};
@@ -134,12 +136,23 @@ impl Error for Shared {
     }
 }
 
-fn spawn_batch(clients: Vec<ClientRef>, req: Message, cx: Cx) -> JoinHandle<io::Result<Batch>> {
-    dialer::spawn(async move { batch_exchange(&clients, &req, cx).await })
+fn spawn_batch(
+    tasks: &Tasks,
+    clients: Vec<ClientRef>,
+    req: Message,
+    cx: Cx,
+) -> JoinHandle<Option<io::Result<Batch>>> {
+    dialer::spawn(
+        tasks,
+        async move { batch_exchange(&clients, &req, cx).await },
+    )
 }
 
-async fn joined(handle: JoinHandle<io::Result<Batch>>) -> io::Result<Batch> {
-    handle.await.map_err(io::Error::other)?
+async fn joined(handle: JoinHandle<Option<io::Result<Batch>>>) -> io::Result<Batch> {
+    handle
+        .await
+        .map_err(io::Error::other)?
+        .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::Interrupted)))
 }
 
 pub(crate) enum PolicyItem {
@@ -176,12 +189,12 @@ enum Cache {
 }
 
 impl Cache {
-    fn new(algorithm: &str, size: i32) -> Self {
+    fn new(algorithm: CacheAlgorithm, size: i32) -> Self {
         let size = usize::try_from(size)
             .ok()
             .filter(|size| *size > 0)
             .unwrap_or(DEFAULT_CACHE_SIZE);
-        if algorithm == "arc" {
+        if algorithm == CacheAlgorithm::Arc {
             Cache::Arc(ArcCache::new(size))
         } else {
             Cache::Lru(LruCache::new(size))
@@ -211,7 +224,8 @@ impl Cache {
     }
 }
 
-type Outcome = Result<Arc<Message>, Arc<io::Error>>;
+/// The answer and the id of the record that told it, which every caller joining the flight notes.
+type Outcome = (Result<Arc<Message>, Arc<io::Error>>, Option<u64>);
 type Flight = watch::Receiver<Option<Outcome>>;
 
 pub(crate) struct GroupParts {
@@ -221,9 +235,10 @@ pub(crate) struct GroupParts {
     pub fallback_ip: Vec<Arc<dyn IpMatch>>,
     pub fallback_lazy: bool,
     pub policy: Arc<Vec<PolicyItem>>,
-    pub cache_algorithm: String,
+    pub cache_algorithm: CacheAlgorithm,
     pub cache_size: i32,
     pub ipv6_timeout: Duration,
+    pub tasks: Tasks,
 }
 
 /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
@@ -237,7 +252,7 @@ pub(crate) struct Group {
 impl Group {
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
         Arc::new(Group {
-            cache: Mutex::new(Cache::new(&parts.cache_algorithm, parts.cache_size)),
+            cache: Mutex::new(Cache::new(parts.cache_algorithm, parts.cache_size)),
             flights: Mutex::new(HashMap::new()),
             parts,
             events,
@@ -334,9 +349,15 @@ impl Group {
         if self.parts.fallback.is_empty() {
             return batch_exchange(&self.parts.main, req, cx).await;
         }
-        let main = spawn_batch(self.parts.main.clone(), req.clone(), cx);
-        let mut fallback = (!self.parts.fallback_lazy)
-            .then(|| spawn_batch(self.parts.fallback.clone(), req.clone(), cx));
+        let main = spawn_batch(&self.parts.tasks, self.parts.main.clone(), req.clone(), cx);
+        let mut fallback = (!self.parts.fallback_lazy).then(|| {
+            spawn_batch(
+                &self.parts.tasks,
+                self.parts.fallback.clone(),
+                req.clone(),
+                cx,
+            )
+        });
         if let Ok(batch) = joined(main).await {
             let ips = msg::answer_ips(&batch.msg);
             if !ips.is_empty() && ips.iter().all(|ip| !self.should_ip_fallback(*ip)) {
@@ -346,15 +367,27 @@ impl Group {
                 return Ok(batch);
             }
         }
-        let handle = fallback
-            .take()
-            .unwrap_or_else(|| spawn_batch(self.parts.fallback.clone(), req.clone(), cx));
+        let handle = fallback.take().unwrap_or_else(|| {
+            spawn_batch(
+                &self.parts.tasks,
+                self.parts.fallback.clone(),
+                req.clone(),
+                cx,
+            )
+        });
         joined(handle).await
     }
 
-    async fn run_query(&self, req: &Message, initiator: Initiator) -> io::Result<Message> {
+    async fn run_query(
+        &self,
+        req: &Message,
+        initiator: Initiator,
+    ) -> (io::Result<Message>, Option<u64>) {
         let Some(query) = msg::first_query(req).cloned() else {
-            return Err(io::Error::other("should have one question at least"));
+            return (
+                Err(io::Error::other("should have one question at least")),
+                None,
+            );
         };
         let trace = Trace::new(&query, initiator);
         let cx = Cx { initiator };
@@ -377,12 +410,12 @@ impl Group {
                 if batch.cache {
                     self.store(&query, &batch.msg, &batch.upstream);
                 }
-                trace.emit(self.events.as_ref(), Ok(&batch.msg), &batch.upstream, false);
-                Ok(batch.msg)
+                let id = trace.emit(self.events.as_ref(), Ok(&batch.msg), &batch.upstream, false);
+                (Ok(batch.msg), id)
             }
             Err(err) => {
-                trace.emit(self.events.as_ref(), Err(&err), "", false);
-                Err(err)
+                let id = trace.emit(self.events.as_ref(), Err(&err), "", false);
+                (Err(err), id)
             }
         }
     }
@@ -410,14 +443,14 @@ impl Group {
         drop(flights);
         let group = Arc::clone(self);
         let request = req.clone();
-        dialer::spawn(async move {
-            let result = group.run_query(&request, initiator).await;
+        dialer::spawn(&self.parts.tasks, async move {
+            let (result, id) = group.run_query(&request, initiator).await;
             {
                 let mut flights = lock(&group.flights);
                 flights.remove(&key);
             }
             let failed = result.is_err();
-            tx.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+            tx.send_replace(Some((result.map(Arc::new).map_err(Arc::new), id)));
             if failed && retry {
                 group.join_flight(&request, initiator, false);
             }
@@ -436,10 +469,13 @@ impl Group {
             .await
             .map_err(|_| io::Error::other("dns query was dropped"))?
             .clone();
-        match outcome {
-            Some(Ok(message)) => Ok((*message).clone()),
-            Some(Err(err)) => Err(io::Error::new(err.kind(), Shared(err))),
-            None => Err(io::Error::other("dns query was dropped")),
+        let Some((result, id)) = outcome else {
+            return Err(io::Error::other("dns query was dropped"));
+        };
+        note_for(initiator, id);
+        match result {
+            Ok(message) => Ok((*message).clone()),
+            Err(err) => Err(io::Error::new(err.kind(), Shared(err))),
         }
     }
 
@@ -456,7 +492,13 @@ impl Group {
             Age::Remaining(u32::try_from(expire.duration_since(now).as_secs()).unwrap_or(u32::MAX))
         };
         if self.events.enabled() {
-            Trace::new(query, initiator).emit(self.events.as_ref(), Ok(&cached), &upstream, true);
+            let id = Trace::new(query, initiator).emit(
+                self.events.as_ref(),
+                Ok(&cached),
+                &upstream,
+                true,
+            );
+            note_for(initiator, id);
         }
         Some((cached, age))
     }
@@ -555,10 +597,12 @@ impl Group {
     ) -> io::Result<LookupIps> {
         let group = Arc::clone(self);
         let name = host.to_string();
-        let v6_task =
-            dialer::spawn(
-                async move { group.lookup_one(&name, RecordType::AAAA, initiator).await },
-            );
+        let v6_task = dialer::spawn(
+            &self.parts.tasks,
+            query_trail::on_trail(async move {
+                group.lookup_one(&name, RecordType::AAAA, initiator).await
+            }),
+        );
         let v4 = self.lookup_one(host, RecordType::A, initiator).await;
         let wait = if self.parts.ipv6_timeout.is_zero() {
             DEFAULT_IPV6_WAIT
@@ -566,7 +610,7 @@ impl Group {
             self.parts.ipv6_timeout
         };
         let v6 = match tokio::time::timeout(wait, v6_task).await {
-            Ok(Ok(Ok(ips))) => ips,
+            Ok(Ok(Some(Ok(ips)))) => ips,
             _ => Vec::new(),
         };
         match v4 {
@@ -593,5 +637,14 @@ impl Group {
             self.lookup_v4(host, initiator).await?
         };
         Ok(found.v4.into_iter().chain(found.v6).collect())
+    }
+}
+
+/// A node's lookup of its own server is the node's, not the connection's.
+fn note_for(initiator: Initiator, id: Option<u64>) {
+    if let Some(id) = id
+        && initiator != Initiator::Proxy
+    {
+        query_trail::note_query(id);
     }
 }

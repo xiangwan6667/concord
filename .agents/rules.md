@@ -30,8 +30,11 @@
   binaries and `tools/`, and in test files. Clippy's `undocumented_unsafe_blocks` holds every block to a `// SAFETY:`
   comment above it; the bench harness alone states its argument in the `allow(unsafe_code)` reason instead. xtask's
   `unsafe_policy` test rejects an `allow` or `expect` of `unsafe_code` anywhere else. A file that must call FFI
-  outside those crates is listed here with its reason and in that test's `EXEMPT`; none is today (the record-layer
-  reads `concord-tls` needed are safe methods in `vendor/boring`). The same test requires `[lints] workspace = true`
+  outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:
+  `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS bytecode once and runs that bytecode in each
+  run's fresh context, through `JS_Eval`, `JS_WriteObject`, `JS_ReadObject` and `JS_EvalFunction`, which rquickjs
+  0.14 offers only as raw calls; it reads only bytecode the same process compiled. (The record-layer reads
+  `concord-tls` needed are safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true`
   in every member's `Cargo.toml`, since a member that sets its own lints could allow `unsafe_code` there.
 - `#[allow]` always carries a `reason`.
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
@@ -154,6 +157,9 @@ replays the list on the new release.
 - Nothing tracked and no commit message names the project's own coordination: its working directories and notes, run
   or branch names, work-line codes. A test vector says which upstream, version and call produced it. The `public_tree`
   test and `check-commits` hold both to the same list.
+- MITM and module sources, tests and fixtures name only reserved hosts (`a.test`, `example.com`) and carry no published
+  third-party module; xtask's `mitm_fixtures` test enforces it, and a real host the product needs goes in
+  `xtask/mitm-hosts.txt` with its reason.
 
 ## Commits
 

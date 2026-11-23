@@ -1,8 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,296 +8,72 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::intercept::{
-    ConnInterceptor, ConnMark, DialFailure, HeldConn, InterceptFlow, Offer, RuleLabel, Upstream,
-    UpstreamDialer, UpstreamRequest,
+    ConnInterceptor, ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
+    RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::sync::lock;
-use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network};
+use concord_common::{
+    Address, ConnStep, ConnTiming, CoreEvent, EventSink, FlowMeta, InboundInfo, InboundKind,
+    Network, ScriptNotification,
+};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
 use hyper::client::conn::{http1 as client1, http2 as client2};
-use hyper::server::conn::{http1 as server1, http2 as server2};
-use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::task::JoinHandle;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsConnector;
 
 use crate::config::RawConfig;
 use crate::cron::UtcClock;
 use crate::facade::{Mitm, MitmEnv};
 use crate::script::ScriptRuntime;
 
-#[derive(Clone, Debug)]
-pub(crate) struct Seen {
-    #[cfg_attr(
-        not(feature = "script"),
-        expect(dead_code, reason = "only the QuickJS tests read it")
-    )]
-    pub method: String,
-    pub path: String,
-    pub host: String,
-    pub headers: HeaderMap,
-    pub body: Vec<u8>,
-    pub version: Version,
+mod origin;
+
+pub(crate) use origin::{
+    Handler, Reply, Service, TestServer, echo, full_body, start_server, start_service,
+};
+
+/// The first value of `name` in `list`, compared without case; empty when absent.
+pub(crate) fn header_value(list: &crate::script::HeaderList, name: &str) -> String {
+    list.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, values)| values.first().cloned())
+        .unwrap_or_default()
 }
 
-pub(crate) struct Reply {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
+/// The test dialer's connections all belong to this app.
+pub(crate) const TEST_APP: &str = "test-app";
 
-impl Reply {
-    pub fn ok(body: &str) -> Reply {
-        Reply {
-            status: 200,
-            headers: Vec::new(),
-            body: body.as_bytes().to_vec(),
-        }
-    }
-
-    pub fn with(mut self, name: &str, value: &str) -> Reply {
-        self.headers.push((name.to_string(), value.to_string()));
-        self
-    }
-}
-
-pub(crate) type Handler = Arc<dyn Fn(&Seen) -> Reply + Send + Sync>;
-
-pub(crate) struct TestServer {
-    pub addr: SocketAddr,
-    pub seen: Arc<Mutex<Vec<Seen>>>,
-    pub connections: Arc<AtomicUsize>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl TestServer {
-    pub fn requests(&self) -> Vec<Seen> {
-        lock(&self.seen).clone()
-    }
-}
-
-fn server_tls(alpn: &[&str]) -> TlsAcceptor {
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let der = CertificateDer::from(cert.der().to_vec());
-    let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![der], key)
-        .unwrap();
-    config.alpn_protocols = alpn.iter().map(|proto| proto.as_bytes().to_vec()).collect();
-    TlsAcceptor::from(Arc::new(config))
-}
-
-async fn answer(
-    mut request: Request<Incoming>,
-    seen: Arc<Mutex<Vec<Seen>>>,
-    handler: Handler,
-) -> Result<http::Response<Full<Bytes>>, io::Error> {
-    let upgrading = request.headers().contains_key(http::header::UPGRADE);
-    let upgrade = upgrading.then(|| hyper::upgrade::on(&mut request));
-    let (parts, body) = request.into_parts();
-    let body = body
-        .collect()
-        .await
-        .map_err(io::Error::other)?
-        .to_bytes()
-        .to_vec();
-    let host = parts
-        .headers
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| parts.uri.authority().map(|authority| authority.to_string()))
-        .unwrap_or_default();
-    let record = Seen {
-        method: parts.method.to_string(),
-        path: parts
-            .uri
-            .path_and_query()
-            .map_or_else(|| "/".to_string(), ToString::to_string),
-        host,
-        headers: parts.headers.clone(),
-        body,
-        version: parts.version,
-    };
-    lock(&seen).push(record.clone());
-    if let Some(upgrade) = upgrade {
-        tokio::spawn(async move {
-            if let Ok(upgraded) = upgrade.await {
-                let mut io = TokioIo::new(upgraded);
-                let mut buf = [0u8; 1024];
-                while let Ok(read) = io.read(&mut buf).await {
-                    if read == 0 || io.write_all(&buf[..read]).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        return Ok(http::Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .body(Full::new(Bytes::new()))
-            .unwrap());
-    }
-    let reply = handler(&record);
-    let mut response = http::Response::builder().status(reply.status);
-    for (name, value) in &reply.headers {
-        response = response.header(name, value);
-    }
-    Ok(response.body(Full::new(Bytes::from(reply.body))).unwrap())
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a loopback server for the tests, not a proxied socket"
-)]
-pub(crate) async fn start_server(tls: bool, alpn: &[&str], handler: Handler) -> TestServer {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let connections = Arc::new(AtomicUsize::new(0));
-    let acceptor = tls.then(|| server_tls(alpn));
-    let task = tokio::spawn({
-        let (seen, connections) = (seen.clone(), connections.clone());
-        async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                connections.fetch_add(1, Ordering::SeqCst);
-                let (seen, handler, acceptor) = (seen.clone(), handler.clone(), acceptor.clone());
-                tokio::spawn(async move {
-                    let service = |seen: Arc<Mutex<Vec<Seen>>>, handler: Handler| {
-                        service_fn(move |request| answer(request, seen.clone(), handler.clone()))
-                    };
-                    match acceptor {
-                        Some(acceptor) => {
-                            let Ok(tls) = acceptor.accept(stream).await else {
-                                return;
-                            };
-                            let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                            if h2 {
-                                let _ = server2::Builder::new(TokioExecutor::new())
-                                    .serve_connection(TokioIo::new(tls), service(seen, handler))
-                                    .await;
-                            } else {
-                                let _ = server1::Builder::new()
-                                    .serve_connection(TokioIo::new(tls), service(seen, handler))
-                                    .with_upgrades()
-                                    .await;
-                            }
-                        }
-                        None => {
-                            let _ = server1::Builder::new()
-                                .serve_connection(TokioIo::new(stream), service(seen, handler))
-                                .with_upgrades()
-                                .await;
-                        }
-                    }
-                });
-            }
-        }
-    });
-    TestServer {
-        addr,
-        seen,
-        connections,
-        task,
-    }
-}
-
-pub(crate) type ServiceBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
-
-pub(crate) type Service = Arc<
-    dyn Fn(Request<Incoming>) -> Pin<Box<dyn Future<Output = http::Response<ServiceBody>> + Send>>
-        + Send
-        + Sync,
->;
-
-pub(crate) fn full_body(data: impl Into<Bytes>) -> ServiceBody {
-    Full::new(data.into())
-        .map_err(|never| match never {})
-        .boxed()
-}
-
-/// A TLS server whose answers the test writes itself: streamed, held open or
-/// with trailers.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a loopback server for the tests, not a proxied socket"
-)]
-pub(crate) async fn start_service(alpn: &[&str], service: Service) -> TestServer {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let acceptor = server_tls(alpn);
-    let task = tokio::spawn({
-        let connections = connections.clone();
-        async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                connections.fetch_add(1, Ordering::SeqCst);
-                let (service, acceptor) = (service.clone(), acceptor.clone());
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(stream).await else {
-                        return;
-                    };
-                    let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                    let serve = service_fn(move |request| {
-                        let answer = service(request);
-                        async move { Ok::<_, io::Error>(answer.await) }
-                    });
-                    if h2 {
-                        let _ = server2::Builder::new(TokioExecutor::new())
-                            .serve_connection(TokioIo::new(tls), serve)
-                            .await;
-                    } else {
-                        let _ = server1::Builder::new()
-                            .serve_connection(TokioIo::new(tls), serve)
-                            .with_upgrades()
-                            .await;
-                    }
-                });
-            }
-        }
-    });
-    TestServer {
-        addr,
-        seen: Arc::default(),
-        connections,
-        task,
-    }
+fn test_conn(id: String, seq: usize) -> Arc<ConnTag> {
+    Arc::new(ConnTag {
+        id,
+        seq: seq as u64,
+        process: TEST_APP.to_string(),
+        ..ConnTag::default()
+    })
 }
 
 pub(crate) struct TestHeld {
-    id: String,
+    conn: Arc<ConnTag>,
     pub mark: Mutex<Option<ConnMark>>,
+    pub steps: Mutex<Vec<ConnStep>>,
 }
 
 impl HeldConn for TestHeld {
-    fn id(&self) -> &str {
-        &self.id
+    fn conn(&self) -> &Arc<ConnTag> {
+        &self.conn
     }
 
     fn release(&self, mark: ConnMark) {
         *lock(&self.mark) = Some(mark);
+    }
+
+    fn mark(&self, step: ConnStep) {
+        lock(&self.steps).push(step);
     }
 }
 
@@ -308,8 +82,13 @@ pub(crate) struct TestDialer {
     pub flows: Mutex<Vec<(InterceptFlow, bool)>>,
     pub closed: Mutex<Vec<(String, Vec<String>)>>,
     pub closed_ids: Mutex<Vec<String>>,
+    pub closed_rules: Mutex<Vec<Option<String>>>,
     rejected: Mutex<HashSet<String>>,
     routes: Mutex<HashMap<String, SocketAddr>>,
+    /// URL substring, chain name, and the server it dials or none to reject.
+    url_routes: Mutex<Vec<(String, String, Option<SocketAddr>)>>,
+    /// The URL of every request routed, none for one routed without a request.
+    pub routed: Mutex<Vec<Option<String>>>,
     pub held: Mutex<Vec<Arc<TestHeld>>>,
     next: AtomicUsize,
 }
@@ -321,8 +100,11 @@ impl TestDialer {
             flows: Mutex::default(),
             closed: Mutex::default(),
             closed_ids: Mutex::default(),
+            closed_rules: Mutex::default(),
             rejected: Mutex::default(),
             routes: Mutex::default(),
+            url_routes: Mutex::default(),
+            routed: Mutex::default(),
             held: Mutex::default(),
             next: AtomicUsize::new(1),
         })
@@ -336,10 +118,22 @@ impl TestDialer {
         lock(&self.routes).insert(host.to_string(), target);
     }
 
+    /// Routes a request whose URL holds `needle` through `name`, rejecting it without a target.
+    pub fn route_url(&self, needle: &str, name: &str, target: Option<SocketAddr>) {
+        lock(&self.url_routes).push((needle.to_string(), name.to_string(), target));
+    }
+
     pub fn dialed(&self) -> Vec<(String, u16)> {
         lock(&self.flows)
             .iter()
             .map(|(flow, _)| (crate::engine::host_of(flow), flow.port))
+            .collect()
+    }
+
+    pub fn steps(&self) -> Vec<Vec<ConnStep>> {
+        lock(&self.held)
+            .iter()
+            .map(|held| lock(&held.steps).clone())
             .collect()
     }
 
@@ -353,57 +147,120 @@ impl TestDialer {
 
 #[async_trait]
 impl UpstreamDialer for TestDialer {
+    async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
+        let host = crate::engine::host_of(&request.flow);
+        let url = request.http.as_ref().map(|http| http.url.to_string());
+        lock(&self.routed).push(url.clone());
+        let by_url = url.as_deref().and_then(|url| {
+            lock(&self.url_routes)
+                .iter()
+                .find(|(needle, ..)| url.contains(needle.as_str()))
+                .cloned()
+        });
+        if let Some((needle, name, target)) = by_url {
+            let rule = Some(RuleLabel {
+                name: Arc::from("URLRegex"),
+                payload: Arc::from(needle.as_str()),
+                index: None,
+            });
+            let reject = match (target, name.as_str()) {
+                (Some(_), _) => None,
+                (None, "REJECT-DROP") => Some(Reject::Drop),
+                (None, _) => Some(Reject::Reply),
+            };
+            return Ok(Route::new(
+                Arc::from([Arc::from(name.as_str())]),
+                rule,
+                reject,
+                false,
+                Box::new(target),
+            ));
+        }
+        let pending = !lock(&self.url_routes).is_empty() && url.is_none();
+        if lock(&self.rejected).contains(&host) {
+            lock(&self.flows).push((request.flow.clone(), request.hold));
+            let rule = Some(RuleLabel {
+                name: Arc::from("DOMAIN"),
+                payload: Arc::from(host.as_str()),
+                index: None,
+            });
+            return Ok(Route::new(
+                Arc::from([Arc::from("REJECT")]),
+                rule,
+                Some(Reject::Reply),
+                pending,
+                Box::new(None::<SocketAddr>),
+            ));
+        }
+        let target = lock(&self.routes).get(&host).copied();
+        Ok(Route::new(
+            Arc::from([Arc::from("DIRECT")]),
+            None,
+            None,
+            pending,
+            Box::new(Some(target.unwrap_or(self.target))),
+        ))
+    }
+
     #[allow(
         clippy::disallowed_methods,
         reason = "the test dialer reaches a loopback server"
     )]
-    async fn dial(&self, request: UpstreamRequest) -> Result<Upstream, DialFailure> {
-        let host = crate::engine::host_of(&request.flow);
-        lock(&self.flows).push((request.flow.clone(), request.hold));
-        if lock(&self.rejected).contains(&host) {
+    async fn dial_routed(
+        &self,
+        request: UpstreamRequest,
+        mut route: Route,
+    ) -> Result<Upstream, DialFailure> {
+        if route.reject.is_some() {
             return Err(DialFailure {
-                chain: vec![Arc::from("REJECT")],
-                rule: Some(RuleLabel {
-                    name: Arc::from("DOMAIN"),
-                    payload: Arc::from(host.as_str()),
-                }),
                 error: io::Error::other("rejected by the rules"),
+                ..route.rejected()
             });
         }
-        let target = lock(&self.routes)
-            .get(&host)
-            .copied()
+        lock(&self.flows).push((request.flow.clone(), request.hold));
+        let target = route
+            .take_plan()
+            .and_then(|plan| plan.downcast::<Option<SocketAddr>>().ok())
+            .and_then(|target| *target)
             .unwrap_or(self.target);
         let stream = tokio::net::TcpStream::connect(target).await?;
-        let id = format!("conn-{}", self.next.fetch_add(1, Ordering::SeqCst));
+        let seq = self.next.fetch_add(1, Ordering::SeqCst);
+        let conn = test_conn(format!("conn-{seq}"), seq);
         let held = request.hold.then(|| {
             let held = Arc::new(TestHeld {
-                id: id.clone(),
+                conn: conn.clone(),
                 mark: Mutex::new(None),
+                steps: Mutex::default(),
             });
             lock(&self.held).push(held.clone());
             held as Arc<dyn HeldConn>
         });
         Ok(Upstream {
             stream: Box::new(stream),
-            id: Some(Arc::from(id.as_str())),
+            conn: Some(conn),
             held,
         })
+    }
+
+    fn reads_http(&self, _flow: &InterceptFlow) -> bool {
+        !lock(&self.url_routes).is_empty()
     }
 
     fn record_closed(
         &self,
         flow: &InterceptFlow,
         chain: &[Arc<str>],
-        _rule: Option<&RuleLabel>,
-    ) -> Option<Arc<str>> {
-        let id = format!("closed-{}", self.next.fetch_add(1, Ordering::SeqCst));
+        rule: Option<&RuleLabel>,
+    ) -> Option<Arc<ConnTag>> {
+        let seq = self.next.fetch_add(1, Ordering::SeqCst);
+        let id = format!("closed-{seq}");
         lock(&self.closed).push((
             crate::engine::host_of(flow),
             chain.iter().map(ToString::to_string).collect(),
         ));
         lock(&self.closed_ids).push(id.clone());
-        Some(Arc::from(id.as_str()))
+        lock(&self.closed_rules).push(rule.map(|rule| format!("{},{}", rule.name, rule.payload)));
+        Some(test_conn(id, seq))
     }
 }
 
@@ -434,12 +291,37 @@ pub(crate) fn flow_of(kind: InboundKind, dst: Address) -> InterceptFlow {
         sniffed: false,
         dst_ip,
         port,
+        timing: ConnTiming::start(),
+        dns_queries: Vec::new(),
+    }
+}
+
+/// Keeps the scripts' notifications a rig's engine publishes.
+#[derive(Default)]
+pub(crate) struct Notices(Mutex<Vec<ScriptNotification>>);
+
+impl Notices {
+    pub fn taken(&self) -> Vec<ScriptNotification> {
+        std::mem::take(&mut *lock(&self.0))
+    }
+}
+
+impl EventSink for Notices {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn publish(&self, event: CoreEvent) {
+        if let CoreEvent::ScriptNotification(notice) = event {
+            lock(&self.0).push(notice);
+        }
     }
 }
 
 pub(crate) struct Rig {
     pub mitm: Mitm,
     pub dialer: Arc<TestDialer>,
+    pub notices: Arc<Notices>,
     _home: tempfile::TempDir,
     pub root: CertificateDer<'static>,
 }
@@ -448,6 +330,13 @@ impl Rig {
     pub fn config(&self, value: serde_json::Value) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
         self.mitm.apply(Some(raw))
+    }
+
+    /// As `config`, with the engine running on `tasks`, as the host's apply does.
+    pub fn config_on(&self, value: serde_json::Value, tasks: concord_common::Tasks) -> Vec<String> {
+        let raw: RawConfig = serde_json::from_value(value).unwrap();
+        self.mitm
+            .apply_section(Some(concord_config::mitm::MitmDef::read(&raw)), tasks)
     }
 
     pub fn resources(&self) -> std::path::PathBuf {
@@ -466,16 +355,20 @@ pub(crate) fn rig_for(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime
 pub(crate) fn rig_without_ca(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dialer = TestDialer::new(server.addr);
+    let notices = Arc::new(Notices::default());
     let mitm = Mitm::new(MitmEnv {
         home: Arc::new(HomeDir::new(home.path())),
         trust: TrustStore::new(&[], Vec::new()),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
         runtime,
+        events: notices.clone(),
+        tasks: concord_common::Tasks::default(),
     });
     Rig {
         mitm,
         dialer,
+        notices,
         _home: home,
         root: CertificateDer::from(Vec::new()),
     }
@@ -550,7 +443,10 @@ impl Client {
         let (near, offer) = offer_on(rig.mitm.interceptor(), flow);
         let name = ServerName::try_from(server_name.to_string()).unwrap();
         let connector = TlsConnector::from(client_config(&rig.root, alpn));
-        let tls = connector.connect(name, near).await?;
+        // A hello the section does not decrypt is left to the caller, which a test never relays.
+        let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, near))
+            .await
+            .map_err(|_| io::Error::other("the TLS handshake got no answer"))??;
         let negotiated = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
         let wire = if negotiated.as_deref() == Some(b"h2") {
             let (sender, conn) = client2::Builder::new(TokioExecutor::new())

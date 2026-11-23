@@ -282,7 +282,9 @@ impl Resolver {
             sock_opts: deps.sock_opts,
             trust: deps.trust,
             ipv6: deps.ipv6,
+            tasks: deps.tasks,
         });
+        let tasks = shared.tasks.clone();
         let system = Arc::new(SystemServers::new(deps.platform));
         let default_ns = if config.enable {
             Vec::new()
@@ -298,7 +300,7 @@ impl Resolver {
             default_ns,
         ));
         let mut builder = Builder {
-            shared,
+            shared: Arc::clone(&shared),
             system_client: Arc::clone(&system_client),
             rules: deps.rules.as_ref(),
             raw: HashMap::new(),
@@ -315,13 +317,19 @@ impl Resolver {
                 fallback_ip: filters.ip,
                 fallback_lazy: lazy,
                 policy: Arc::new(policy),
-                cache_algorithm: config.cache_algorithm.clone(),
+                cache_algorithm: config.cache_algorithm,
                 cache_size: config.cache_max_size,
                 ipv6_timeout: timeout,
+                tasks: tasks.clone(),
             };
         let no_filters = || Filters {
             domain: Vec::new(),
             ip: Vec::new(),
+        };
+        let events = &deps.events;
+        let plain = |clients| {
+            let parts = parts(clients, Vec::new(), no_filters(), false, Vec::new(), config);
+            Group::new(parts, Arc::clone(events))
         };
 
         let ipv6 = config.ipv6 && deps.ipv6;
@@ -333,17 +341,7 @@ impl Resolver {
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
 
         if !config.enable {
-            let main = Group::new(
-                parts(
-                    vec![Arc::clone(&builder.system_client)],
-                    Vec::new(),
-                    no_filters(),
-                    false,
-                    Vec::new(),
-                    config,
-                ),
-                Arc::clone(&deps.events),
-            );
+            let main = plain(vec![Arc::clone(&builder.system_client)]);
             return Ok(Arc::new(Resolver {
                 default: Arc::clone(&main),
                 main,
@@ -354,21 +352,13 @@ impl Resolver {
                 ipv6: AtomicBool::new(deps.ipv6),
                 clients: builder.all,
                 system,
+                scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
+                dial: Arc::clone(&shared),
             }));
         }
 
         let default_clients = builder.clients(&config.default_nameserver, false)?;
-        let default = Group::new(
-            parts(
-                default_clients,
-                Vec::new(),
-                no_filters(),
-                false,
-                Vec::new(),
-                config,
-            ),
-            Arc::clone(&deps.events),
-        );
+        let default = plain(default_clients);
         builder.bootstrap = Some(Arc::clone(&default));
 
         let respect = config.respect_rules;
@@ -426,6 +416,8 @@ impl Resolver {
             ipv6: AtomicBool::new(deps.ipv6),
             clients: builder.all,
             system,
+            scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
+            dial: Arc::clone(&shared),
         }))
     }
 }

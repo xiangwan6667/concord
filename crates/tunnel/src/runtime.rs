@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::packet::PacketSession;
+use concord_common::scripts::ScriptHooks;
 use concord_common::{
-    Address, BoxStream, FindProcessMode, FlowHandler, FlowKey, FlowMeta, HostResolver, InboundKind,
-    Initiator, IpVersion, LookupIps, ProcessInfo, TunnelMode, UdpFlow, UdpPayload, UdpReply,
+    Address, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta, HostResolver,
+    InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode, UdpFlow,
+    UdpPayload, UdpReply,
 };
 use concord_dns::Resolver;
 use concord_group::{Outbounds, Touch};
@@ -16,7 +18,6 @@ use concord_net::LoopbackGuard;
 use concord_platform::Platform;
 use concord_rules::RouteProgram;
 use concord_rules::geo::GeoStore;
-use tokio::runtime::Handle;
 
 use crate::flow::FlowState;
 use crate::intercept::{ConnInterceptor, UpstreamDialer};
@@ -37,6 +38,9 @@ pub struct Runtime {
     pub sniffer: Arc<Dispatcher>,
     pub geo: Arc<GeoStore>,
     pub platform: Arc<dyn Platform>,
+    pub scripts: Arc<dyn ScriptHooks>,
+    /// What the core's own connections resolve with: `dns` without its scripts.
+    inner_dns: Arc<dyn HostResolver>,
     pub(crate) owner_cache: OwnerCache,
 }
 
@@ -48,25 +52,45 @@ impl Runtime {
         sniffer: Arc<Dispatcher>,
         geo: Arc<GeoStore>,
         platform: Arc<dyn Platform>,
+        scripts: Arc<dyn ScriptHooks>,
     ) -> Self {
         Runtime {
             program,
             outbounds,
+            inner_dns: dns.unscripted(),
             dns,
             sniffer,
             geo,
             platform,
+            scripts,
             owner_cache: OwnerCache::default(),
         }
     }
 
     pub(crate) fn dns_lookup<'a>(
         &'a self,
+        flow: &FlowState,
         host: &'a str,
         version: IpVersion,
         initiator: Initiator,
     ) -> impl Future<Output = io::Result<LookupIps>> + Send + 'a {
-        self.dns.lookup(host, version, initiator)
+        if flow.is_inner() {
+            self.inner_dns.lookup(host, version, initiator)
+        } else {
+            self.dns.lookup(host, version, initiator)
+        }
+    }
+
+    /// The outbounds' dial environment, resolving without `dns` scripts for the core's own flows.
+    pub(crate) fn env_for(&self, flow: &FlowState) -> Arc<DialEnv> {
+        let env = self.outbounds.env();
+        if !flow.is_inner() {
+            return env;
+        }
+        Arc::new(DialEnv {
+            resolver: Arc::clone(&self.inner_dns),
+            ..(*env).clone()
+        })
     }
 }
 
@@ -169,7 +193,7 @@ pub(crate) struct Inner {
     pub table: Arc<ConnTable>,
     pub loopback: Arc<LoopbackGuard>,
     pub nat: UdpNat,
-    pub handle: Handle,
+    pub tasks: Tasks,
     pub interceptor: ArcSwapOption<InterceptorSlot>,
     runtime: ArcSwapOption<Runtime>,
     live: ArcSwap<LiveOptions>,
@@ -202,14 +226,15 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    /// Call inside the runtime that should carry the flows.
-    pub fn new(table: Arc<ConnTable>, loopback: Arc<LoopbackGuard>) -> Self {
+    /// Flows run on `tasks`; they end when the connection table closes them, not when the engine
+    /// stops.
+    pub fn new(table: Arc<ConnTable>, loopback: Arc<LoopbackGuard>, tasks: Tasks) -> Self {
         Tunnel {
             inner: Arc::new(Inner {
                 table,
                 loopback,
                 nat: UdpNat::default(),
-                handle: Handle::current(),
+                tasks,
                 interceptor: ArcSwapOption::empty(),
                 runtime: ArcSwapOption::empty(),
                 live: ArcSwap::from_pointee(LiveOptions::default()),
@@ -262,6 +287,10 @@ impl Tunnel {
 
     pub fn set_live(&self, live: LiveOptions) {
         self.inner.live.store(Arc::new(live));
+    }
+
+    pub fn tasks(&self) -> &Tasks {
+        &self.inner.tasks
     }
 
     pub fn table(&self) -> &Arc<ConnTable> {
@@ -375,8 +404,8 @@ impl RouteExplanation {
 impl FlowHandler for Tunnel {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
         self.inner
-            .handle
-            .spawn(tcp::handle(self.inner.clone(), meta, stream));
+            .tasks
+            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream));
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {

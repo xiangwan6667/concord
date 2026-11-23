@@ -1,3 +1,4 @@
+use concord_common::ScriptNotification;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,10 @@ impl ScriptDial for Loopback {
             Some(addr) => Ok(Box::new(tokio::net::TcpStream::connect(addr).await?)),
             None => Err(io::Error::other("no route")),
         }
+    }
+
+    fn tasks(&self) -> concord_common::Tasks {
+        concord_common::Tasks::default()
     }
 }
 
@@ -99,6 +104,7 @@ fn response_invocation() -> ScriptInvocation {
             ),
         ]),
         body: Some(br#"{"ad":true,"items":[1,2]}"#.to_vec()),
+        trailers: None,
     });
     invocation
 }
@@ -115,6 +121,106 @@ async fn run(
     tokio::time::timeout(Duration::from_secs(10), program.run(invocation))
         .await
         .expect("the script did not finish")
+}
+
+#[tokio::test]
+async fn a_response_script_sees_and_replaces_the_trailers_after_the_body() {
+    let rig = rig();
+    let source = r#"$done({trailers: $response.trailers === undefined ? {} : {...$response.trailers, 'grpc-message': 'ok'}})"#;
+    let mut invocation = response_invocation();
+    invocation.response.as_mut().unwrap().trailers = Some(headers(&[("grpc-status", &["0"])]));
+    let result = run(&rig, source, invocation).await.unwrap();
+    assert_eq!(
+        result.trailers,
+        Some(headers(&[
+            ("Grpc-Status", &["0"]),
+            ("Grpc-Message", &["ok"])
+        ]))
+    );
+    let result = run(&rig, source, response_invocation()).await.unwrap();
+    assert_eq!(result.trailers, Some(headers(&[])));
+}
+
+#[tokio::test]
+async fn a_notification_carries_the_url_each_app_names_it_by() {
+    let rig = rig();
+    let posted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut invocation = request_invocation();
+    invocation.name = "notes".into();
+    invocation.notify = Some({
+        let posted = posted.clone();
+        Arc::new(move |notice| lock(&posted).push(notice))
+    });
+    run(
+        &rig,
+        r#"
+        $notification.post('a', 's', 'b', {url: 'https://a.test/1'});
+        $notification.post('a', '', '', {'open-url': 'https://a.test/2'});
+        $notification.post('a', '', '', {openUrl: 'https://a.test/3'});
+        $notification.post('a', '', '', 'https://a.test/4');
+        $notification.post(1, null);
+        $done({});
+        "#,
+        invocation,
+    )
+    .await
+    .unwrap();
+    let posted = lock(&posted);
+    let urls: Vec<&str> = posted.iter().map(|notice| notice.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://a.test/1",
+            "https://a.test/2",
+            "https://a.test/3",
+            "https://a.test/4",
+            ""
+        ]
+    );
+    assert_eq!(
+        posted[0],
+        ScriptNotification {
+            script: "notes".into(),
+            title: "a".into(),
+            subtitle: "s".into(),
+            body: "b".into(),
+            url: "https://a.test/1".into(),
+            at: posted[0].at,
+            connection: None,
+            exchange: None,
+        }
+    );
+    assert_eq!(
+        (posted[4].title.as_str(), posted[4].subtitle.as_str()),
+        ("1", "")
+    );
+}
+
+#[tokio::test]
+async fn full_header_mode_hands_each_header_value_and_takes_entries_back() {
+    let rig = rig();
+    let mut invocation = response_invocation();
+    invocation.full_header = true;
+    let result = run(
+        &rig,
+        r#"
+        const cookies = $response.headers.filter((entry) => entry.field === 'Set-Cookie');
+        $done({headers: [...cookies, {field: 'x-count', value: String(cookies.length)}, {field: 'bad name', value: 'x'}]});
+        "#,
+        invocation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.header,
+        Some(headers(&[
+            (
+                "Set-Cookie",
+                &["a=1; Path=/", "b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT"],
+            ),
+            ("X-Count", &["2"]),
+        ]))
+    );
 }
 
 #[tokio::test]
@@ -677,4 +783,122 @@ async fn web_globals_follow_the_whatwg_rules() {
     .await
     .unwrap();
     assert_eq!(result.url, "https://example.test/1111111111");
+}
+
+#[tokio::test]
+async fn a_run_sees_nothing_an_earlier_run_of_the_same_script_left() {
+    let rig = rig();
+    let source = br#"
+        const seen = [typeof globalThis.mark, typeof Array.prototype.leak, typeof globalThis.later].join(",");
+        globalThis.mark = 1;
+        Array.prototype.leak = () => 1;
+        setTimeout(() => { globalThis.later = 1; }, 1);
+        new Promise(() => {});
+        $done({ body: seen });
+    "#;
+    let program = rig.runtime.compile("t", source).unwrap();
+    for _ in 0..3 {
+        let result = program.run(request_invocation()).await.unwrap();
+        assert_eq!(
+            result.body.as_deref(),
+            Some(&b"undefined,undefined,undefined"[..])
+        );
+    }
+}
+
+/// Where one script run's time goes, phase by phase, run by hand on the Linux VM:
+/// `cargo test -p concord-mitm --release --lib run_phases -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement, run by hand on the Linux VM"]
+async fn run_phases() {
+    use rquickjs::{Context, Runtime};
+    use std::time::Instant;
+    let rounds: usize = std::env::var("MM_ROUNDS").map_or(500, |n| n.parse().unwrap());
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    }
+    fn timed(rounds: usize, mut step: impl FnMut()) -> f64 {
+        median(
+            (0..rounds)
+                .map(|_| {
+                    let started = Instant::now();
+                    step();
+                    started.elapsed().as_secs_f64() * 1e6
+                })
+                .collect(),
+        )
+    }
+    let eval = |ctx: &rquickjs::Ctx<'_>, source: &str| {
+        ctx.eval::<rquickjs::Value<'_>, _>(source).unwrap();
+    };
+    let input = serde_json::to_string(&super::run::build_input(&request_invocation())).unwrap();
+    let natives = format!("globalThis.__native = {{ input: () => {input} }};");
+    let shared = Runtime::new().unwrap();
+    let phases = [
+        (
+            "thread spawn and join",
+            timed(rounds, || std::thread::spawn(|| ()).join().unwrap()),
+        ),
+        (
+            "Runtime::new and drop",
+            timed(rounds, || drop(Runtime::new().unwrap())),
+        ),
+        (
+            "Context::full and drop, runtime reused",
+            timed(rounds, || drop(Context::full(&shared).unwrap())),
+        ),
+        (
+            "polyfill",
+            timed(rounds, || {
+                let context = Context::full(&shared).unwrap();
+                context.with(|ctx| eval(&ctx, super::run::POLYFILL));
+            }),
+        ),
+        (
+            "polyfill and prelude",
+            timed(rounds, || {
+                let context = Context::full(&shared).unwrap();
+                context.with(|ctx| {
+                    eval(&ctx, &natives);
+                    eval(&ctx, super::run::POLYFILL);
+                    eval(&ctx, super::run::PRELUDE);
+                });
+            }),
+        ),
+    ];
+    let compiled = super::bytecode::prelude(false);
+    let from_bytecode = timed(rounds, || {
+        let context = Context::full(&shared).unwrap();
+        context.with(|ctx| {
+            eval(&ctx, &natives);
+            super::bytecode::run(&ctx, compiled).unwrap();
+        });
+    });
+    let fresh_runtime_bytecode = timed(rounds, || {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            eval(&ctx, &natives);
+            super::bytecode::run(&ctx, compiled).unwrap();
+        });
+    });
+    println!("MM-PHASE bytecode size: {} bytes", compiled.len());
+    println!("MM-PHASE polyfill and prelude from bytecode, runtime reused: {from_bytecode:.1} us");
+    println!("MM-PHASE the same in a fresh runtime: {fresh_runtime_bytecode:.1} us");
+    let rig = rig();
+    let program = rig.runtime.compile("t", b"$done({})").unwrap();
+    let mut whole = Vec::new();
+    for _ in 0..rounds {
+        let started = Instant::now();
+        program.run(request_invocation()).await.unwrap();
+        whole.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+    for (name, us) in phases {
+        println!("MM-PHASE {name}: {us:.1} us");
+    }
+    println!(
+        "MM-PHASE a whole run of $done({{}}): {:.1} us",
+        median(whole)
+    );
 }

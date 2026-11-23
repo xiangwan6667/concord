@@ -70,7 +70,10 @@
       "external-doh-server",
       "geosite-matcher",
       "etag-support",
-      "global-client-fingerprint"
+      "global-client-fingerprint",
+      "lgbm-auto-update",
+      "lgbm-update-interval",
+      "lgbm-url"
     ],
     "inert": [
       "geodata-loader"
@@ -110,6 +113,25 @@
       "proxy-providers": null,
       "rule-providers": null,
       "sub-rules": null
+    },
+    "values": {
+      "mode": [
+        "rule",
+        "global",
+        "direct"
+      ],
+      "log-level": [
+        "debug",
+        "info",
+        "warning",
+        "error",
+        "silent"
+      ],
+      "find-process-mode": [
+        "always",
+        "strict",
+        "off"
+      ]
     }
   },
   "dns": {
@@ -124,6 +146,7 @@
       "direct-nameserver-follow-policy",
       "use-hosts",
       "use-system-hosts",
+      "append-system",
       "respect-rules",
       "fake-ip-range",
       "fake-ip-filter",
@@ -173,8 +196,8 @@
       "fake-ip-range": "198.18.0.1/16",
       "fake-ip-range6": "",
       "fake-ip-filter": [
-        "dns.msftnsci.com",
-        "www.msftnsci.com",
+        "dns.msftncsi.com",
+        "www.msftncsi.com",
         "www.msftconnecttest.com"
       ],
       "fake-ip-filter-mode": "blacklist",
@@ -192,6 +215,22 @@
       "proxy-server-nameserver-policy": null,
       "direct-nameserver": null,
       "direct-nameserver-follow-policy": false
+    },
+    "values": {
+      "enhanced-mode": [
+        "normal",
+        "fake-ip",
+        "redir-host"
+      ],
+      "fake-ip-filter-mode": [
+        "blacklist",
+        "whitelist",
+        "rule"
+      ],
+      "cache-algorithm": [
+        "lru",
+        "arc"
+      ]
     }
   },
   "dns.fallback-filter": {
@@ -282,6 +321,17 @@
       ],
       "auto-route": true,
       "auto-detect-interface": true
+    },
+    "values": {
+      "stack": [
+        "gvisor",
+        "mips"
+      ],
+      "congestion-controller": [
+        "cubic",
+        "reno",
+        "bbr"
+      ]
     }
   },
   "sniffer": {
@@ -359,7 +409,9 @@
       "store-fake-ip"
     ],
     "t1": [],
-    "t2": [],
+    "t2": [
+      "smart-collector-size"
+    ],
     "inert": [
       "store-selected"
     ],
@@ -367,6 +419,18 @@
       "store-selected": true,
       "store-fake-ip": false
     }
+  },
+  "proxy-values": {
+    "ip-stack.mode": [
+      "auto",
+      "gvisor",
+      "mips"
+    ],
+    "ip-stack.congestion-controller": [
+      "cubic",
+      "reno",
+      "bbr"
+    ]
   },
   "rule-types": {
     "t0": [
@@ -408,7 +472,10 @@
       "DOMAIN-WILDCARD",
       "DSCP",
       "IN-NAME",
-      "REMATCH-NAME"
+      "REMATCH-NAME",
+      "URL-REGEX",
+      "USER-AGENT",
+      "SCRIPT"
     ],
     "t2": []
   },
@@ -453,7 +520,8 @@
     "select",
     "url-test",
     "fallback",
-    "load-balance"
+    "load-balance",
+    "smart"
   ],
   "proxy-groups": {
     "t0": [
@@ -479,6 +547,7 @@
       "hidden",
       "icon",
       "tolerance",
+      "policy-priority",
       "default-selected",
       "strategy",
       "hash-key"
@@ -487,7 +556,11 @@
     "t2": [
       "routing-mark",
       "interface-name",
-      "dialer-proxy"
+      "dialer-proxy",
+      "uselightgbm",
+      "collectdata",
+      "sample-rate",
+      "prefer-asn"
     ],
     "inert": [],
     "defaults": {}

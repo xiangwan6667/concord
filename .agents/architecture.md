@@ -27,7 +27,7 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | Pure | `config`, `rules` | Profile parsing and validation; the rule compiler and route program. No tokio |
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
 | Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
-| Links | `transport`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux, QUIC over a `PacketSession` (proxy and DNS); the outbound protocols and how a node's link is composed |
+| Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed |
 | Services | `dns`, `group` | Resolver, upstreams, fake-ip, cache; groups, providers, health checks |
 | Pipeline | `tunnel` | Pre-handle, sniff, route, dial, track, relay; UDP NAT; connection table |
 | Edges | `inbound`, `tun`, `mitm` | mixed/http/socks/redir/tproxy listeners; TUN device, routes and stack driver; MITM, scripts, capture |
@@ -49,8 +49,17 @@ flows through `common::intercept`, and the engine's default-on `mitm` feature li
 3. Sniff: a bounded peek (TLS SNI, HTTP Host); the bytes are kept and replayed with `PeekedStream`.
 4. MITM offer, when an interceptor is installed: it takes the flow or hands it back.
 5. Route and dial, overlapped with reading the client's first bytes: the route program resolves IP and process
-   lazily, groups resolve to a leaf, the leaf's `Outbound::connect` dials through `Sockets`. A retry happens only
-   when another IP or route could succeed, at most twice.
+   lazily, groups resolve to a leaf, the leaf's `Outbound::connect` dials through `Sockets`. The flow is dialed once
+   under a 5 s deadline. Within it, `net/src/dial.rs` tries each resolved address of the target or server (in order,
+   all at once with `tcp-concurrent`; with both families the preferred one has 300 ms to win) and stops at a
+   `no_retry` error or descriptor exhaustion. A failed dial is not retried; it is reported to the url-test, fallback
+   and load-balance groups on the chain. A chain through a smart group is the exception (`tunnel/src/smart.rs`):
+   after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
+   group's next member is dialed, at most two more within the same 5 s, ejected members last. An attempt that a
+   member not yet tried, not ejected and with a route could still follow is bounded by the RTO of its member's
+   connect time (at least 1 s); a member that ran out of that bound while another then connected is reported as
+   failed. A group a selection holds on one member is not
+   redialed.
 6. Track: the connection is registered in `ConnTable`, which owns metering and cancellation; dropping the
    registration removes it.
 7. Relay: `net/src/relay.rs` drives both directions in one task. Each ordinary read borrows a pooled buffer with a
@@ -67,9 +76,17 @@ A config apply builds a new `tunnel::Runtime` and swaps it in; flows already run
 The route decision and the outbound socket are two tables (`tunnel/src/udp/`): flows keyed by (source,
 destination) are routed once, and sessions keyed by (source, outbound) are shared, so each destination follows its
 own rule while the external mapping stays endpoint-independent. A protocol that can reach only one destination per
-session (plain vmess) adds the destination to the session key. One connection record per session; idle sessions are
-swept on a coarse timer; the flow table is capped. Sending tries `poll_send` inline and falls back to a bounded
-per-session queue; each session has one receive task.
+session (plain vmess) adds the destination to the session key. One connection record per session. A task that runs
+only while there is UDP traffic sweeps idle flows and sessions once a second, and the NAT clock counts its ticks. A
+full flow table evicts its oldest sixteenth at once, so a port scan does not rescan it for every new flow.
+
+The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.rs`). Inside a `BatchRound`, datagrams
+for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
+sent when the round ends. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
+as sing-tun's `packetFlows` does; a flow this thread removes is forgotten at once, and another thread's removal
+reaches the round at the next round. Outside a round, sending tries `poll_send` inline and falls back to a bounded
+per-session queue. Each session has one receive task, unless its reply writer adopts it (`UdpReply::adopt`): the TUN
+driver then polls the session's replies in its own rounds, and a task only waits for the session to be closed.
 
 UDP inbound loops charge tokio's cooperative budget per receive (`consume_budget`), because a socket that reports
 spurious readiness (Windows AFD) would otherwise hold a worker indefinitely.
@@ -79,13 +96,20 @@ spurious readiness (Windows AFD) would otherwise hold a worker indefinitely.
 `Outbound` is the one trait a leaf implements; groups are not outbounds. `proxy/src/build.rs` maps each
 `ProxyKind` to its builder, wrapped in sing-mux when configured. A node's `Link` composes dial, TLS and a
 `TransportStack` of closed `Layer` variants; QUIC protocols (hysteria, hysteria2, tuic, shadowquic) use quinn through
-`proxy/src/quic`. Dependencies arrive through `DialEnv` (`SocketFactory`, `HostResolver`, `NodeDialer`,
-`EventSink`). Datagram-over-stream protocols share `dgram::{Encoder, Decoder}`.
+`proxy/src/quic.rs`, which resolves the node, opens its socket and runs the handshake, and `concord-quic`, which holds
+what needs no node: socket obfuscation and port hopping, the congestion controllers, shared connections, the
+stream type, the quinn runtime whose drivers run on the engine's tasks and the socket over a `PacketSession` that
+carries a `dialer-proxy`. DoQ and DoH3 take the runtime and that socket from it too. `concord-quic` depends on
+`concord-common` alone. Dependencies arrive through `DialEnv`
+(`SocketFactory`, `HostResolver`, `NodeDialer`, `EventSink`). Datagram protocols share `dgram`: an `Encoder` frames a
+datagram in front of its payload for either carrier. Over a byte stream (trojan, VLESS, VMess, UDP-over-TCP, mieru,
+gost relay) `StreamSession` pairs it with a `Decoder` that reassembles frames; over UDP to a relay (SOCKS5,
+Shadowsocks, ShadowsocksR) `UdpRelay` pairs it with an `Opener` that unframes each whole datagram in place.
 
 TLS has two backends: rustls with aws-lc-rs by default, BoringSSL where a `client-fingerprint` needs a browser
 ClientHello; REALITY and ECH are implemented in `concord-tls`.
 rustls runs on the native record engine as soon as the handshake ends. A node's own TLS (`Link::open`) and the
-HTTP/2 carriers (Gun, XHTTP) use `connect_whole`: a read takes the rest of the current record and up to a copy
+HTTP/2 carriers (Gun, XHTTP) use `connect_whole_dialing`: a read takes the rest of the current record and up to a copy
 buffer of the next off the socket. `connect`, for Vision and the handshakes that hand the transport back, reads to
 record boundaries. `into_split` hands each half its direction's keys, sequences, KeyUpdate schedule and what was
 read ahead. BoringSSL keeps its own object and moves to the engine at a quiescent `into_split` when the suite
@@ -98,15 +122,46 @@ fallback. Vision's explicit record-boundary connection and REALITY already own t
 the stack driver over `concord-netstack`, Concord's own TCP stack. Flows go to the tunnel through `FlowHandler`
 like any inbound. Receive rings are owned mmaps that opt out of transparent huge pages.
 
+The driver is one Tokio task per queue (`tun/src/stack/driver.rs`). Each poll runs rounds of device reads, stack
+input, timers and transmit until nothing is left or `MAX_ROUNDS` have run, and a poll that still has work wakes
+itself, which puts it behind the worker's other tasks. A round reads at most `RX_BATCH` packets; on macOS, the one
+device that returns more than one packet per read, a read asks for `RX_BATCH_START` at first, twice as many after a
+full read and half as many after one under half full. Before each pass it drains its own poller under `OwnWake`
+(`stack/own_wake.rs`), so the wakes that drain raises for the driver itself do not send it back through the
+scheduler. On Linux and Android the device and the sockets of adopted sessions sit on a queue poller
+(`tun/src/reactor.rs`): while the driver is busy they stay there, and when it goes idle `Reactor::set_busy` parks on
+that poller until the waits have cost what moving each descriptor back to Tokio would, then moves them. The
+trade-offs against sing-tun's engine goroutine are under "TUN driver scheduling" in `reference-choices.md`.
+
 ## Engine And Control Plane
 
 `concord-engine` owns home, platform, the event hub, `ConnTable`, selections, route counters, options, listeners and
 the current runtime. An apply is serialized: load the profile, compile the route program, build the runtime, swap it,
 then reconcile listeners, TUN and DNS; providers load afterwards and report `loaded`. A rejected profile falls back to
 the built-in empty config and says so. Background tasks belong to the engine's `TaskTracker` and are awaited on
-shutdown, up to a bound. The proxy layer registers its tasks there through `concord_common::Tasks`, which a build
-context carries; a node's tasks end when the node is dropped or the engine stops, and xtask's `task_owner` test
-keeps `tokio::spawn` out of `proxy`, `transport`, `net` and `tls`.
+shutdown, up to a bound. Every other crate registers its tasks there through `concord_common::Tasks`. A config's
+nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the
+connection table get one the stop leaves alone, because closing every connection ends their flows. The listeners,
+the TUN stack and MITM outlive a shutdown, so they take the config's `Tasks` each time they start or apply, not once:
+the stop is replaced at shutdown, and what they leave running (accepted connections, DNS answers, sessions) ends with
+it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
+`JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
+`tun`, `mitm`, `engine` and `api`.
+
+What the engine runs has one of three lifetimes, and a new service picks one:
+
+- The core's, from `core.init` to shutdown: the control plane, the external controller, MITM's CA, scripts and
+  captures, the geo store and its auto-update.
+- A config's, from one apply to the next: the runtime (rules, nodes, resolver, groups), health checks, provider and
+  rule-set updates, NTP and the fake-ip store. They run whether or not the core runs.
+- A run's, from `engine.start` to `engine.stop`: what takes traffic in, the inbound listeners, the desktop TUN and
+  `dns.listen`, and MITM's scheduled scripts. An apply opens them only while the core runs. Android's TUN comes and
+  goes with `tun.start` and `tun.stop` instead, and its stop ends the run.
+
+A stop leaves established connections relaying. A new service starts and stops where the Go core's counterpart does;
+a departure needs a reason the Go behaviour is wrong for the host and an entry in `reference-choices.md`, as
+`dns.listen` has. `engine::lifecycle_tests` walks apply, start, stop and start again and fails when a port or a
+task begun by a start outlives the stop.
 
 The control plane is layered: `proto` (types, errors, the method registry with execution class `inline`, `serial` or
 `concurrent`, stream policies `latest`, `drop_oldest` or `resync`) → `api` (one async function per method) → `rpc`
@@ -116,13 +171,9 @@ delivery.
 
 ## Pending Restructure
 
-Still open:
+Nothing is open.
 
-- Proxy and transport owners: move the QUIC infrastructure in `proxy/src/quic` into its own crate, preserving
-  the transport and DNS users' dependency direction.
-- Proxy owners: fold `udprelay::UdpCodec` into `dgram`.
-
-`proxy/src/quic/congestion.rs` and `proxy/src/quic/socket.rs` already use `concord_common::sync::lock`.
+`quic/src/congestion.rs` and `quic/src/socket.rs` already use `concord_common::sync::lock`.
 mieru's and AmneziaWG's `invalid` add a protocol prefix and stay local.
 
 Settled, not pending: `ss::crypto::CryptoIo` and `SsKey` stay in `ss`, because Trojan's `ss` option is the Shadowsocks
@@ -135,10 +186,11 @@ eight (`tls/src/reality/schedule.rs`); each follows its protocol, so one helper 
 read inside the same `Half::poll` loop, and `RecordIo::tcp` (`tls/src/record.rs`) follows record alignment, so a
 snapshot would hold back the switch to splice or direct I/O by a turn.
 
-Found in the structure survey and left to their owners:
-
-- `proxy/src/lazy.rs` spreads the deferred-header state across `HeadFirst`'s stage and `Kick`'s four states. Low
-  priority: one state machine when the file next changes.
+`proxy/src/lazy.rs` keeps two state machines on purpose. `HeadFirst` holds one enum for its own header (held,
+staged, open). `Kick` watches any inner stream that sends its header on a zero-length write, vmess, smux, shadowsocks
+and VLESS streams as well as `HeadFirst`, and records whether a read or a write started it, which only the layer
+above the inner stream can see once the halves split. Merging them needs a `Stream` method that reports the header
+phase, a decision in every `stream_policy!`.
 
 The tunnel first-byte window and sniff waits, h2io ping timeout and xhttp keepalive period are registered in
 `reference-choices.md`. `tunnel::tcp::MeteredStream` forwards both owned reads and writes and meters their bytes.

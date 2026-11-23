@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 
 use crate::eval::{Ev, Node, Yield};
 use crate::observed::Observed;
-use crate::prog::Op;
+use crate::prog::{Op, host_holds};
 use crate::program::{MatchCtx, RouteProgram, RuleRef, Step};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -19,11 +19,11 @@ enum Advance {
     Pos(u32),
 }
 
-enum Outcome {
+enum Outcome<'p> {
     Next,
     Enter { sub: u32, from: u32 },
     Candidate { idx: u32, advance: Advance },
-    Yield(Step<'static>),
+    Yield(Step<'p>),
 }
 
 /// The execution cursor over a program. It allocates only when `SUB-RULE`
@@ -35,6 +35,7 @@ pub struct Run<'p> {
     pending: Option<Advance>,
     replay: u32,
     observed: Observed,
+    http_pending: bool,
 }
 
 impl<'p> Run<'p> {
@@ -46,7 +47,19 @@ impl<'p> Run<'p> {
             pending: None,
             replay: 0,
             observed: Observed::default(),
+            http_pending: false,
         }
+    }
+
+    /// A rule passed over so far was left undecided for want of an HTTP request: with the
+    /// request read, matching could stop earlier.
+    pub fn http_pending(&self) -> bool {
+        self.http_pending
+    }
+
+    fn passed_over(&mut self, ev: &Ev<'_>) -> Outcome<'p> {
+        self.http_pending |= ev.unknown && ev.http_gap;
+        Outcome::Next
     }
 
     /// Restarts at a named list; unknown names use the main list, as `getRules` does.
@@ -102,7 +115,7 @@ impl<'p> Run<'p> {
                 Op::Leaf { idx, node } => match prog.nodes.get(node as usize) {
                     None => Outcome::Next,
                     Some(node) => match ev.eval(node) {
-                        Ok(false) => Outcome::Next,
+                        Ok(false) => self.passed_over(&ev),
                         Ok(true) => match node {
                             Node::SubRule { sub, .. } => Outcome::Enter {
                                 sub: *sub,
@@ -116,11 +129,11 @@ impl<'p> Run<'p> {
                         Err(why) => Outcome::Yield(self.yielded(why)),
                     },
                 },
-                Op::Host { idx, how } => {
+                Op::Host { idx, how, extended } => {
                     if prog
                         .table
                         .payload(idx)
-                        .is_some_and(|payload| how.matches(ev.host, payload))
+                        .is_some_and(|payload| host_holds(&ev, how, extended, payload))
                     {
                         Outcome::Candidate {
                             idx,
@@ -134,7 +147,7 @@ impl<'p> Run<'p> {
                     None => Outcome::Next,
                     Some(run) => {
                         miss_end = Some(run.end);
-                        match run.next_from(ev.host, frame.pos, &prog.table) {
+                        match run.next_in(&ev, frame.pos, &prog.table) {
                             Some(idx) => Outcome::Candidate {
                                 idx,
                                 advance: Advance::Pos(idx + 1),
@@ -213,13 +226,17 @@ impl<'p> Run<'p> {
         )
     }
 
-    fn yielded(&mut self, why: Yield) -> Step<'static> {
+    fn yielded(&mut self, why: Yield) -> Step<'p> {
         match why {
             Yield::Ip(counted) => {
                 self.replay = counted;
                 Step::NeedIp
             }
             Yield::Process => Step::NeedProcess,
+            Yield::Script(id) => Step::NeedScript {
+                id,
+                name: self.program.script_name(id),
+            },
         }
     }
 
