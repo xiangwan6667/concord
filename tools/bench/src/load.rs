@@ -28,29 +28,35 @@ pub enum Workload {
     TcpRr,
     TcpCrr,
     UdpStream,
+    UdpMulti,
     UdpRr,
+    UdpCrr,
     MitmRr,
     MitmH2Rr,
     MitmCrr,
     HttpRr,
+    PageLoad,
     Idle,
     Startup,
     Large,
 }
 
 impl Workload {
-    pub const ALL: [Workload; 14] = [
+    pub const ALL: [Workload; 17] = [
         Workload::TcpDown,
         Workload::TcpUp,
         Workload::TcpMulti,
         Workload::TcpRr,
         Workload::TcpCrr,
         Workload::UdpStream,
+        Workload::UdpMulti,
         Workload::UdpRr,
+        Workload::UdpCrr,
         Workload::MitmRr,
         Workload::MitmH2Rr,
         Workload::MitmCrr,
         Workload::HttpRr,
+        Workload::PageLoad,
         Workload::Idle,
         Workload::Startup,
         Workload::Large,
@@ -64,11 +70,14 @@ impl Workload {
             Workload::TcpRr => "tcp-rr",
             Workload::TcpCrr => "tcp-crr",
             Workload::UdpStream => "udp-stream",
+            Workload::UdpMulti => "udp-multi",
             Workload::UdpRr => "udp-rr",
+            Workload::UdpCrr => "udp-crr",
             Workload::MitmRr => "mitm-rr",
             Workload::MitmH2Rr => "mitm-h2-rr",
             Workload::MitmCrr => "mitm-crr",
             Workload::HttpRr => "http-rr",
+            Workload::PageLoad => "page-load",
             Workload::Idle => "idle",
             Workload::Startup => "startup",
             Workload::Large => "large",
@@ -83,7 +92,11 @@ impl Workload {
             Workload::TcpRr => "64-byte request and response on one connection: per-packet latency",
             Workload::TcpCrr => "connect, one byte each way, close: handshake latency and rate",
             Workload::UdpStream => "windowed UDP echo: goodput, loss and RTT",
+            Workload::UdpMulti => "parallel windowed UDP echoes: aggregate goodput and fairness",
             Workload::UdpRr => "one UDP ping in flight: RTT and loss",
+            Workload::UdpCrr => {
+                "a fresh UDP socket, one ping, close: many short sessions, as a port scan opens them"
+            }
             Workload::MitmRr => {
                 "mitm cases: 64-byte HTTP/1.1 POST and answer over one TLS connection"
             }
@@ -93,6 +106,9 @@ impl Workload {
             Workload::MitmCrr => "mitm cases: TLS connect, one HTTP/1.1 exchange, close",
             Workload::HttpRr => {
                 "mitm cases: 64-byte plain HTTP/1.1 POST and answer over one connection"
+            }
+            Workload::PageLoad => {
+                "pages of --page-conns HTTPS connections opened at once, 10 to 200 KiB each: time to the last byte and to each response head"
             }
             Workload::Idle => {
                 "memory per held connection, and what stays after they close; on mitm cases each holds a TLS session after one exchange"
@@ -107,7 +123,10 @@ impl Workload {
     }
 
     pub fn needs_udp(self) -> bool {
-        matches!(self, Workload::UdpStream | Workload::UdpRr)
+        matches!(
+            self,
+            Workload::UdpStream | Workload::UdpMulti | Workload::UdpRr | Workload::UdpCrr
+        )
     }
 
     /// Speaks HTTP to the origin's HTTPS or HTTP port, so it runs on the mitm cases only.
@@ -147,7 +166,9 @@ pub struct Ctx {
     pub pids: Pids,
     pub flows: usize,
     pub crr_conns: usize,
+    pub rr_slow: Option<Duration>,
     pub crr_concurrency: usize,
+    pub page_conns: usize,
     pub udp_size: usize,
     pub udp_window: usize,
     pub idle_conns: usize,
@@ -155,6 +176,8 @@ pub struct Ctx {
     pub far_netns: Option<String>,
     /// Set on the mitm cases, whose origin gave the CA.
     pub tls: Option<crate::mitm::Clients>,
+    /// Trusting the origin's CA on every case, for `page-load`.
+    pub origin_tls: Option<crate::mitm::Clients>,
 }
 
 impl Ctx {
@@ -360,8 +383,13 @@ pub async fn run(workload: Workload, ctx: &Ctx) -> Io<Metrics> {
         Workload::TcpMulti => stream(ctx, Direction::Down, ctx.flows).await,
         Workload::TcpRr => rr(ctx).await,
         Workload::TcpCrr => crr(ctx).await,
-        Workload::UdpStream => udp(ctx, ctx.udp_size, ctx.udp_window).await,
-        Workload::UdpRr => udp(ctx, 64, 1).await,
+        Workload::UdpStream => udp(ctx, ctx.udp_size, ctx.udp_window, 1).await,
+        Workload::UdpMulti => udp(ctx, ctx.udp_size, ctx.udp_window, ctx.flows).await,
+        Workload::UdpRr => udp(ctx, 64, 1, 1).await,
+        Workload::UdpCrr => {
+            let (entry, target) = (ctx.entry, ctx.at(ctx.ports.udp));
+            crr_with(ctx, "udp-crr", move || udp_crr_once(entry, target)).await
+        }
         Workload::MitmRr => mitm::rr(ctx, Wire::H1).await,
         Workload::MitmH2Rr => mitm::rr(ctx, Wire::H2).await,
         Workload::MitmCrr => {
@@ -369,6 +397,7 @@ pub async fn run(workload: Workload, ctx: &Ctx) -> Io<Metrics> {
             crr_with(ctx, "mitm-crr", move || mitm::crr_once(ctx_.clone())).await
         }
         Workload::HttpRr => mitm::rr(ctx, Wire::Plain).await,
+        Workload::PageLoad => page_load(ctx).await,
         Workload::Idle | Workload::Startup | Workload::Large => {
             Err(format!("{} runs on a fresh core", workload.name()))
         }
@@ -586,7 +615,15 @@ async fn rr(ctx: &Ctx) -> Io<Metrics> {
         stream.read_exact(&mut reply).await.map_err(io("rr"))?;
         samples.push(sent.elapsed().as_nanos() as u64);
     }
-    let metrics = rr_metrics(started, windows.close(), &mut samples);
+    let mut metrics = rr_metrics(started, windows.close(), &mut samples);
+    if let Some(slow) = ctx.rr_slow.filter(|_| !samples.is_empty()) {
+        let slow = slow.as_nanos() as u64;
+        let over = samples.iter().filter(|&&ns| ns > slow).count();
+        metrics.insert(
+            "slow_pct".into(),
+            over as f64 * 100.0 / samples.len() as f64,
+        );
+    }
     socks::abort(stream);
     Ok(metrics)
 }
@@ -676,6 +713,91 @@ where
     Ok(m)
 }
 
+/// Between pages, so each one starts on a core gone idle, as a reader's next click does.
+const PAGE_GAP: Duration = Duration::from_millis(250);
+/// Pages fetched straight from the origin before each trial: the machine's pace without the core.
+const BARE_PAGES: usize = 8;
+
+/// `n` sizes from 10 to 200 KiB, evenly spaced on a log scale.
+fn page_sizes(n: usize) -> Vec<usize> {
+    (0..n)
+        .map(|i| {
+            let t = if n > 1 {
+                i as f64 / (n - 1) as f64
+            } else {
+                0.0
+            };
+            (10_240.0 * 20f64.powf(t)).round() as usize
+        })
+        .collect()
+}
+
+async fn page_load(ctx: &Ctx) -> Io<Metrics> {
+    let clients = ctx.origin_tls.as_ref().ok_or("the origin gave no CA")?;
+    let target = ctx.at(ctx.ports.https);
+    let sizes = page_sizes(ctx.page_conns);
+    let mut bare = Vec::with_capacity(BARE_PAGES);
+    for _ in 0..BARE_PAGES {
+        let (done, _) = mitm::page(Entry::Tun, target, clients, &sizes)
+            .await
+            .map_err(|e| format!("bare page: {e}"))?;
+        bare.push(done);
+        tokio::time::sleep(PAGE_GAP).await;
+    }
+    let warm_until = Instant::now() + ctx.warmup;
+    while Instant::now() < warm_until {
+        mitm::page(ctx.entry, target, clients, &sizes)
+            .await
+            .map_err(|e| format!("warmup page: {e}"))?;
+        tokio::time::sleep(PAGE_GAP).await;
+    }
+    let windows = Windows::open(ctx.pids);
+    let started = Instant::now();
+    let (mut pages, mut heads, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    while started.elapsed() < ctx.duration {
+        match mitm::page(ctx.entry, target, clients, &sizes).await {
+            Ok((done, page_heads)) => {
+                pages.push(done);
+                heads.extend(page_heads);
+            }
+            Err(e) => errors.push(e),
+        }
+        tokio::time::sleep(PAGE_GAP).await;
+    }
+    let closed = windows.close();
+    if pages.is_empty() {
+        return Err(format!("every page failed: {}", error_kinds(&errors)));
+    }
+    if !errors.is_empty() {
+        eprintln!(
+            "  page-load: {} of {} pages failed: {}",
+            errors.len(),
+            pages.len() + errors.len(),
+            error_kinds(&errors)
+        );
+    }
+    let mut m = Metrics::new();
+    let count = pages.len() as f64;
+    m.insert("pages".into(), count);
+    m.insert(
+        "error_pct".into(),
+        errors.len() as f64 * 100.0 / (count + errors.len() as f64),
+    );
+    for (name, samples) in [
+        ("page", &mut pages),
+        ("ttfb", &mut heads),
+        ("bare_page", &mut bare),
+    ] {
+        samples.sort_unstable();
+        let ms: Vec<f64> = samples.iter().map(|&ns| ns as f64 / 1e6).collect();
+        for (label, q) in [("p50", 0.5), ("p95", 0.95)] {
+            m.insert(format!("{name}_{label}_ms"), stats::quantile(&ms, q));
+        }
+    }
+    costs(&mut m, &closed, None, Some(("cpu_us_per_page", count, 1e3)));
+    Ok(m)
+}
+
 /// The three most common failures with their counts, so an exhausted resource (an OS error code) shows apart
 /// from a refused or timed-out connection.
 fn error_kinds(errors: &[String]) -> String {
@@ -712,55 +834,106 @@ async fn crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
 
 const LOSS_AFTER: Duration = Duration::from_millis(250);
 
-/// `window` packets of `size` bytes in flight; one missing for `LOSS_AFTER` counts
-/// as lost and frees its slot.
-async fn udp(ctx: &Ctx, size: usize, window: usize) -> Io<Metrics> {
-    let flow = Udp::open(ctx.entry, ctx.at(ctx.ports.udp))
-        .await
-        .map_err(io("udp associate"))?;
-    let header = flow.header_len();
+/// What one UDP flow counted inside the measured window.
+#[derive(Default)]
+struct UdpTally {
+    sent: u64,
+    received: u64,
+    lost: u64,
+    rtts: Vec<u64>,
+}
+
+/// `flows` UDP flows, each with `window` packets of `size` bytes in flight; one missing for
+/// `LOSS_AFTER` counts as lost and frees its slot.
+async fn udp(ctx: &Ctx, size: usize, window: usize, flows: usize) -> Io<Metrics> {
     let size = size.max(16);
+    let mut opened = Vec::with_capacity(flows);
+    for _ in 0..flows {
+        let flow = Udp::open(ctx.entry, ctx.at(ctx.ports.udp))
+            .await
+            .map_err(io("udp associate"))?;
+        opened.push(flow);
+    }
+    let measure_from = Instant::now() + ctx.warmup;
+    let end = measure_from + ctx.duration;
+    let tasks: Vec<_> = opened
+        .into_iter()
+        .map(|flow| tokio::spawn(udp_flow(flow, size, window, measure_from, end)))
+        .collect();
+    tokio::time::sleep_until(measure_from.into()).await;
+    let windows = Windows::open(ctx.pids);
+    let started = Instant::now();
+    let mut tallies = Vec::with_capacity(flows);
+    for task in tasks {
+        tallies.push(task.await.map_err(|e| format!("udp flow: {e}"))??);
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let closed = windows.close();
+    let received: u64 = tallies.iter().map(|t| t.received).sum();
+    if received == 0 {
+        return Err("no UDP packet came back".into());
+    }
+    let sent: u64 = tallies.iter().map(|t| t.sent).sum();
+    let lost: u64 = tallies.iter().map(|t| t.lost).sum();
+    let per_flow: Vec<f64> = tallies
+        .iter()
+        .map(|t| (t.received * size as u64) as f64 * 8.0 / 1e6 / elapsed)
+        .collect();
+    let mut rtts: Vec<u64> = tallies.into_iter().flat_map(|t| t.rtts).collect();
+    let mut m = Metrics::new();
+    let bytes = received * size as u64;
+    m.insert("mbps".into(), bytes as f64 * 8.0 / 1e6 / elapsed);
+    m.insert("pps".into(), received as f64 / elapsed);
+    m.insert("loss_pct".into(), lost as f64 * 100.0 / sent.max(1) as f64);
+    if flows > 1 {
+        m.insert("jain".into(), stats::jain(&per_flow));
+        m.insert(
+            "min_flow_mbps".into(),
+            per_flow.iter().copied().fold(f64::INFINITY, f64::min),
+        );
+    }
+    latency_metrics(&mut m, "rtt_", &mut rtts, 1e3, "us");
+    costs(&mut m, &closed, Some(bytes * 2), None);
+    Ok(m)
+}
+
+/// Counts only packets sent from `measure_from` on, and stops at `end`.
+async fn udp_flow(
+    flow: Udp,
+    size: usize,
+    window: usize,
+    measure_from: Instant,
+    end: Instant,
+) -> Io<UdpTally> {
+    let header = flow.header_len();
     let mut packet = vec![0u8; header + size];
     let mut buf = vec![0u8; 65_536];
     let mut inflight: HashMap<u64, Instant> = HashMap::with_capacity(window * 2);
     let mut seq = 0u64;
-    let begun = Instant::now();
-    let measure_from = begun + ctx.warmup;
-    let mut windows = None;
-    let mut window_start = None;
-    let (mut sent, mut received, mut lost) = (0u64, 0u64, 0u64);
-    let mut rtts = Vec::new();
+    let mut tally = UdpTally::default();
     loop {
         let now = Instant::now();
-        if windows.is_none() && now >= measure_from {
-            windows = Some(Windows::open(ctx.pids));
-            window_start = Some(now);
-        }
-        if let Some(start) = window_start
-            && now.duration_since(start) >= ctx.duration
-        {
+        if now >= end {
             break;
         }
-        if now.duration_since(begun) > ctx.warmup + ctx.duration + Duration::from_secs(5) {
-            break;
-        }
+        let measuring = now >= measure_from;
         while inflight.len() < window {
             seq += 1;
             packet[header..header + 8].copy_from_slice(&seq.to_le_bytes());
             flow.send(&mut packet).await.map_err(io("udp send"))?;
             inflight.insert(seq, Instant::now());
-            if window_start.is_some() {
-                sent += 1;
+            if measuring {
+                tally.sent += 1;
             }
         }
         match tokio::time::timeout(Duration::from_millis(20), flow.recv(&mut buf)).await {
             Ok(Ok(payload)) if payload.len() >= 8 => {
                 let id = u64::from_le_bytes(payload[..8].try_into().unwrap_or_default());
                 if let Some(at) = inflight.remove(&id)
-                    && window_start.is_some_and(|s| at >= s)
+                    && at >= measure_from
                 {
-                    received += 1;
-                    rtts.push(at.elapsed().as_nanos() as u64);
+                    tally.received += 1;
+                    tally.rtts.push(at.elapsed().as_nanos() as u64);
                 }
             }
             Ok(Ok(_)) => {}
@@ -770,25 +943,31 @@ async fn udp(ctx: &Ctx, size: usize, window: usize) -> Io<Metrics> {
         let now = Instant::now();
         inflight.retain(|_, at| {
             let keep = now.duration_since(*at) < LOSS_AFTER;
-            if !keep && window_start.is_some_and(|s| *at >= s) {
-                lost += 1;
+            if !keep && *at >= measure_from {
+                tally.lost += 1;
             }
             keep
         });
     }
-    let elapsed = window_start.map_or(0.0, |s| s.elapsed().as_secs_f64());
-    let closed = windows.ok_or("udp window never opened")?.close();
-    if received == 0 {
-        return Err("no UDP packet came back".into());
+    Ok(tally)
+}
+
+/// One short UDP session: a fresh socket, one 64-byte ping and its echo, then close.
+async fn udp_crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
+    let started = Instant::now();
+    let work = async {
+        let flow = Udp::open(entry, target).await?;
+        let mut packet = vec![0u8; flow.header_len() + 64];
+        flow.send(&mut packet).await?;
+        let mut buf = [0u8; 2048];
+        flow.recv(&mut buf).await?;
+        Ok::<_, std::io::Error>(())
+    };
+    match tokio::time::timeout(LOSS_AFTER, work).await {
+        Ok(Ok(())) => Ok(started.elapsed().as_nanos() as u64),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("lost".into()),
     }
-    let mut m = Metrics::new();
-    let bytes = received * size as u64;
-    m.insert("mbps".into(), bytes as f64 * 8.0 / 1e6 / elapsed);
-    m.insert("pps".into(), received as f64 / elapsed);
-    m.insert("loss_pct".into(), lost as f64 * 100.0 / sent.max(1) as f64);
-    latency_metrics(&mut m, "rtt_", &mut rtts, 1e3, "us");
-    costs(&mut m, &closed, Some(bytes * 2), None);
-    Ok(m)
 }
 
 /// Holds `ctx.idle_conns` connections, each proven end to end, and reads the core
@@ -926,7 +1105,34 @@ pub async fn settled(pid: u32, ready: Duration, settle: Duration) -> Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::error_kinds;
+    use super::{Entry, error_kinds, mitm, page_sizes};
+
+    #[test]
+    fn page_sizes_span_ten_to_two_hundred_kib() {
+        let sizes = page_sizes(16);
+        assert_eq!((sizes[0], sizes[15]), (10_240, 204_800));
+        assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[tokio::test]
+    async fn a_page_reads_every_resource_whole() {
+        let (authority, tls) = mitm::authority().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(mitm::serve_https(stream, tls.clone()));
+            }
+        });
+        let clients = mitm::Clients::new(&authority).unwrap();
+        let (done, heads) = mitm::page(Entry::Tun, target, &clients, &page_sizes(6))
+            .await
+            .unwrap();
+        assert_eq!(heads.len(), 6);
+        assert!(heads.iter().all(|&head| head <= done));
+        let oversized = mitm::page(Entry::Tun, target, &clients, &[300 * 1024]).await;
+        assert!(oversized.unwrap_err().contains("64 of 307200 bytes"));
+    }
 
     #[test]
     fn error_kinds_lists_the_commonest_failures_first() {

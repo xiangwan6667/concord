@@ -9,7 +9,12 @@ mod android;
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
 mod other;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod queued;
@@ -249,8 +254,15 @@ impl TunDevice {
         {
             builder = builder.offload(offload).multi_queue(queues > 1);
         }
-        if let Some(name) = options.device.as_deref().filter(|name| !name.is_empty()) {
-            builder = builder.name(name);
+        match options.device_name(crate::route::Os::current()) {
+            Some(name) => builder = builder.name(name),
+            None => {
+                if let Some(name) = options.device.as_deref().filter(|name| !name.is_empty()) {
+                    tracing::info!(
+                        "tun device name {name} is not a utun unit; the system names it"
+                    );
+                }
+            }
         }
         #[cfg(windows)]
         {
